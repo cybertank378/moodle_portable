@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\manage_exam_schedule;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * Unified bidirectional master data sync Web Service for Aksaventra CBT.
  *
@@ -264,12 +266,19 @@ class sync_master extends external_api {
                   ORDER BY q.id DESC";
             $records = $DB->get_records_sql($sql, [], 0, 500);
         } else {
+            $hasLegacyCategory = $dbman->field_exists('question', 'category');
+            $hasLegacyHidden = $dbman->field_exists('question', 'hidden');
+            $fields = 'id, name, questiontext, questiontextformat, qtype, defaultmark, generalfeedback';
+            if ($hasLegacyCategory) {
+                $fields .= ', category AS questioncategoryid';
+            }
+            $select = $hasLegacyHidden ? 'parent = 0 AND hidden = 0' : 'parent = 0';
             $records = $DB->get_records_select(
                 'question',
-                'parent = 0',
+                $select,
                 null,
                 'id DESC',
-                'id, name, questiontext, questiontextformat, qtype, defaultmark, generalfeedback',
+                $fields,
                 0,
                 500
             );
@@ -432,7 +441,7 @@ class sync_master extends external_api {
             return '';
         }
 
-        if (str_contains($html, '@@PLUGINFILE@@/') && $itemid > 0 && function_exists('get_file_storage')) {
+        if (strpos($html, '@@PLUGINFILE@@/') !== false && $itemid > 0 && function_exists('get_file_storage')) {
             try {
                 $fs = get_file_storage();
                 $file_records = $DB->get_records_select(
@@ -639,7 +648,7 @@ class sync_master extends external_api {
             }
         }
 
-        // 3. Fallback for Moodle 4.x or course context lookup.
+        // 3. Fallback for Moodle 3.9 / 4.x course context lookup.
         if ($course) {
             try {
                 $coursecontext = \context_course::instance($course->id);
@@ -653,6 +662,12 @@ class sync_master extends external_api {
                 );
                 if ($existingcat) {
                     return (int)$existingcat->id;
+                }
+                if (!class_exists('\core_question\local\bank\question_bank_helper') && function_exists('question_get_default_category')) {
+                    $legacycat = question_get_default_category($coursecontext->id, true);
+                    if ($legacycat && !empty($legacycat->id)) {
+                        return (int)$legacycat->id;
+                    }
                 }
             } catch (\Throwable $e) {
                 // Continue to generic fallback.
@@ -812,8 +827,19 @@ class sync_master extends external_api {
                 }
             }
         } else {
+            $hasLegacyCategory = $dbman->field_exists('question', 'category');
+            $hasLegacyVersion = $dbman->field_exists('question', 'version');
+            $hasLegacyHidden = $dbman->field_exists('question', 'hidden');
+
+            if ($hasLegacyCategory || $hasVersioning) {
+                $categoryid = self::resolve_default_question_category($data);
+            }
+
             $q = new \stdClass();
             $q->parent = 0;
+            if ($hasLegacyCategory) {
+                $q->category = $categoryid;
+            }
             $q->name = $code;
             $q->questiontext = $stem;
             $q->questiontextformat = FORMAT_HTML;
@@ -824,15 +850,23 @@ class sync_master extends external_api {
             $q->qtype = $moodleQtype;
             $q->length = 1;
             $q->stamp = make_unique_id_code();
+            if ($hasLegacyVersion) {
+                $q->version = make_unique_id_code();
+            }
+            if ($hasLegacyHidden) {
+                $q->hidden = 0;
+            }
             $q->timecreated = $now;
             $q->timemodified = $now;
             $q->createdby = $ownerid;
             $q->modifiedby = $ownerid;
             $qid = (int)$DB->insert_record('question', $q);
 
-            // Register question natively in Moodle 5 question_bank_entries & question_versions.
+            // Register question natively in Moodle 4.x/5.x question_bank_entries & question_versions.
             if ($hasVersioning) {
-                $categoryid = self::resolve_default_question_category($data);
+                if ($categoryid <= 0) {
+                    $categoryid = self::resolve_default_question_category($data);
+                }
                 $idnumber = $code !== '' ? $code : null;
                 if ($idnumber !== null && $DB->record_exists('question_bank_entries', [
                     'questioncategoryid' => $categoryid,

@@ -72,7 +72,7 @@ class manage_classes_and_users {
             if ($email !== '') {
                 $existing->email = $email;
             }
-            if ($password !== '' && !str_starts_with($password, '$argon2')) {
+            if ($password !== '' && strpos($password, '$argon2') !== 0) {
                 $existing->password = password_hash($password, PASSWORD_DEFAULT);
             }
             if ($suspended !== null) {
@@ -92,7 +92,7 @@ class manage_classes_and_users {
             $user->suspended = $suspended ?? 0;
             $user->mnethostid = $CFG->mnet_localhost_id;
             $user->username = $username;
-            $rawPass = ($password !== '' && !str_starts_with($password, '$argon2')) ? $password : $username;
+            $rawPass = ($password !== '' && strpos($password, '$argon2') !== 0) ? $password : $username;
             $user->password = password_hash($rawPass, PASSWORD_DEFAULT);
             $user->firstname = $firstname;
             $user->lastname = $lastname !== '' ? $lastname : '-';

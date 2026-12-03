@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\get_exam_recapitulation;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to fetch full exam results recapitulation for teachers.
  *

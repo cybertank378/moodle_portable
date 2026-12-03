@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\manage_classes_and_users;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to manage student accounts and classrooms/cohorts.
  *
