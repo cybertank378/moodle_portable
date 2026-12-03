@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\manage_exam_schedule;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to fetch and manage exam schedules from Next.js.
  *

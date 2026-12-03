@@ -88,8 +88,8 @@ class observer {
         if ($modulename !== 'cbt') {
             return;
         }
-        $action = str_contains($event->eventname, 'deleted') ? 'deleted' : 'updated';
-        if (str_contains($event->eventname, 'created')) {
+        $action = (strpos((string)$event->eventname, 'deleted') !== false) ? 'deleted' : 'updated';
+        if (strpos((string)$event->eventname, 'created') !== false) {
             $action = 'created';
         }
         self::dispatch('cbt', $action, (int)($other['instanceid'] ?? $event->objectid));
@@ -97,16 +97,16 @@ class observer {
 
     public static function on_question_changed(\core\event\base $event): void {
         $action = 'updated';
-        if (str_contains($event->eventname, 'created')) {
+        if (strpos((string)$event->eventname, 'created') !== false) {
             $action = 'created';
-        } elseif (str_contains($event->eventname, 'deleted')) {
+        } elseif (strpos((string)$event->eventname, 'deleted') !== false) {
             $action = 'deleted';
         }
         self::dispatch('question', $action, (int)$event->objectid);
     }
 
     public static function on_user_enrolment_changed(\core\event\base $event): void {
-        $enrolAction = str_contains($event->eventname, 'deleted') ? 'deleted' : 'created';
+        $enrolAction = (strpos((string)$event->eventname, 'deleted') !== false) ? 'deleted' : 'created';
         self::dispatch('user', 'updated', (int)($event->relateduserid ?: $event->objectid), [
             'courseid' => (int)($event->courseid ?? 0),
             'enrolment_action' => $enrolAction,

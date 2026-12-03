@@ -24,6 +24,8 @@ use mod_cbt\application\usecase\finalize_attempt;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to finalize and submit student exam attempt.
  *

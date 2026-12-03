@@ -66,7 +66,7 @@ function clean_moodle_question_html(string $raw_html, string $filearea = 'questi
     }
 
     // 1. Resolve @@PLUGINFILE@@/<filename> into inline data:<mimetype>;base64,... from Moodle file storage
-    if (str_contains($html, '@@PLUGINFILE@@/') && $itemid > 0 && function_exists('get_file_storage')) {
+    if (strpos($html, '@@PLUGINFILE@@/') !== false && $itemid > 0 && function_exists('get_file_storage')) {
         try {
             $fs = get_file_storage();
             $file_records = $DB->get_records_select(
@@ -678,7 +678,7 @@ try {
         if ($urow) {
             $user_uuid = $urow['id'];
             $existing_hash = (string)($urow['passwordHash'] ?? '');
-            if (str_starts_with($existing_hash, '$argon2') && !str_starts_with((string)$pwd, '$argon2')) {
+            if (strpos($existing_hash, '$argon2') === 0 && strpos((string)$pwd, '$argon2') !== 0) {
                 $pwd = $existing_hash;
             }
             $stmt_user_update->execute([$uid, $uname, $fullname, $pwd, $role, $className, $classGroupId, $isActive, $user_uuid]);
@@ -756,11 +756,15 @@ try {
                  ORDER BY q.id DESC
             ", [], 0, 500);
         } else {
+            $hasLegacyCategory = $dbman->field_exists('question', 'category');
+            $hasLegacyHidden = $dbman->field_exists('question', 'hidden');
+            $catSelect = $hasLegacyCategory ? ', q.category AS questioncategoryid' : '';
+            $hiddenWhere = $hasLegacyHidden ? ' AND q.hidden = 0' : '';
             $raw_questions = $DB->get_records_sql("
                 SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat,
-                       q.defaultmark, q.generalfeedback
+                       q.defaultmark, q.generalfeedback{$catSelect}
                   FROM {question} q
-                 WHERE q.parent = 0
+                 WHERE q.parent = 0{$hiddenWhere}
                  ORDER BY q.id DESC
             ", [], 0, 500);
         }

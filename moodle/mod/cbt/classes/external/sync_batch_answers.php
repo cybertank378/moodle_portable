@@ -24,6 +24,8 @@ use mod_cbt\application\usecase\batch_sync_answers;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service for atomic optimistic batch answer sync.
  *
