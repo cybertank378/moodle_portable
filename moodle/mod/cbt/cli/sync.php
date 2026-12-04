@@ -1146,6 +1146,9 @@ try {
         return $is_pgsql ? ($val ? 'true' : 'false') : ($val ? 1 : 0);
     };
 
+    // Inisialisasi Moodle DB Manager sebelum tahap 0a
+    $dbman = $DB->get_manager();
+
     // 0a. SINKRONISASI KATEGORI & SUBKATEGORI COURSE (MDL_COURSE_CATEGORIES -> CourseCategory)
     $category_uuid_by_moodle_id = [];
     $category_count = 0;
@@ -1157,7 +1160,8 @@ try {
             'id, name, idnumber, parent, depth, visible, sortorder'
         );
         $stmt_cat_select = $prepare_sql("SELECT `id` FROM `CourseCategory` WHERE `moodleCategoryId` = ? LIMIT 1");
-        $stmt_cat_select_name = $prepare_sql("SELECT `id` FROM `CourseCategory` WHERE `name` = ? AND (`parentId` = ? OR (`parentId` IS NULL AND ? IS NULL)) LIMIT 1");
+        $stmt_cat_select_name_root = $prepare_sql("SELECT `id` FROM `CourseCategory` WHERE `name` = ? AND `parentId` IS NULL LIMIT 1");
+        $stmt_cat_select_name_child = $prepare_sql("SELECT `id` FROM `CourseCategory` WHERE `name` = ? AND `parentId` = ? LIMIT 1");
         $stmt_cat_update = $prepare_sql("UPDATE `CourseCategory` SET `moodleCategoryId` = ?, `name` = ?, `idNumber` = ?, `parentId` = ?, `depth` = ?, `isVisible` = ?, `sortOrder` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
         $stmt_cat_insert = $prepare_sql("INSERT INTO `CourseCategory` (`id`, `moodleCategoryId`, `name`, `idNumber`, `parentId`, `depth`, `isVisible`, `sortOrder`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
 
@@ -1179,8 +1183,13 @@ try {
             $stmt_cat_select->execute([$cat_moodle_id]);
             $crow = $stmt_cat_select->fetch();
             if (!$crow) {
-                $stmt_cat_select_name->execute([$cat_name, $parent_uuid, $parent_uuid]);
-                $crow = $stmt_cat_select_name->fetch();
+                if ($parent_uuid === null) {
+                    $stmt_cat_select_name_root->execute([$cat_name]);
+                    $crow = $stmt_cat_select_name_root->fetch();
+                } else {
+                    $stmt_cat_select_name_child->execute([$cat_name, $parent_uuid]);
+                    $crow = $stmt_cat_select_name_child->fetch();
+                }
             }
 
             if ($crow) {
@@ -1199,8 +1208,10 @@ try {
     $courses = $DB->get_records_select('course', 'id > 1', null, 'fullname ASC', 'id, category, fullname, shortname, idnumber, summary, visible');
     $course_count = 0;
     $course_subject_name_map = []; // moodle course id => resolved unique Subject.name
-    $stmt_sub_select = $prepare_sql("SELECT `id` FROM `Subject` WHERE `moodleCourseId` = ? OR `name` = ? LIMIT 1");
+    $stmt_sub_select_mid = $prepare_sql("SELECT `id` FROM `Subject` WHERE `moodleCourseId` = ? LIMIT 1");
+    $stmt_sub_select_unlinked = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? AND `moodleCourseId` IS NULL LIMIT 1");
     $stmt_sub_name_check = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? AND `id` <> ? LIMIT 1");
+    $stmt_sub_name_any = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? LIMIT 1");
     $stmt_sub_update = $prepare_sql("UPDATE `Subject` SET `moodleCourseId` = ?, `courseIdNumber` = ?, `name` = ?, `shortName` = ?, `description` = ?, `isVisible` = ?, `categoryId` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
     $stmt_sub_insert = $prepare_sql("INSERT INTO `Subject` (`id`, `moodleCourseId`, `courseIdNumber`, `name`, `shortName`, `description`, `isVisible`, `categoryId`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
 
@@ -1219,16 +1230,40 @@ try {
             ? $category_uuid_by_moodle_id[$moodle_cat_id]
             : null;
 
-        $stmt_sub_select->execute([$cid, $cname]);
-        $srow = $stmt_sub_select->fetch();
+        // 1. Prioritaskan pencarian berdasarkan moodleCourseId
+        $stmt_sub_select_mid->execute([$cid]);
+        $srow = $stmt_sub_select_mid->fetch();
+
+        // 2. Jika belum ada, cek apakah ada Subject manual (moodleCourseId IS NULL) dengan nama sama
+        if (!$srow) {
+            $stmt_sub_select_unlinked->execute([$cname]);
+            $srow = $stmt_sub_select_unlinked->fetch();
+        }
+
         if ($srow) {
             $stmt_sub_name_check->execute([$cname, $srow['id']]);
             if ($stmt_sub_name_check->fetch()) {
                 $suffix = $cshort ? " ({$cshort})" : " (#{$cid})";
                 $cname = mb_substr($cname, 0, 190 - mb_strlen($suffix)) . $suffix;
+                $stmt_sub_name_check->execute([$cname, $srow['id']]);
+                if ($stmt_sub_name_check->fetch()) {
+                    $suffix = " (#{$cid})";
+                    $cname = mb_substr($cname, 0, 190 - mb_strlen($suffix)) . $suffix;
+                }
             }
             $stmt_sub_update->execute([$cid, $cidnum, $cname, $cshort, $cdesc, $cvis, $cat_uuid, $srow['id']]);
         } else {
+            // Pastikan nama unik sebelum INSERT jika course lain sudah memakai nama yang sama
+            $stmt_sub_name_any->execute([$cname]);
+            if ($stmt_sub_name_any->fetch()) {
+                $suffix = $cshort ? " ({$cshort})" : " (#{$cid})";
+                $cname = mb_substr($cname, 0, 190 - mb_strlen($suffix)) . $suffix;
+                $stmt_sub_name_any->execute([$cname]);
+                if ($stmt_sub_name_any->fetch()) {
+                    $suffix = " (#{$cid})";
+                    $cname = mb_substr($cname, 0, 190 - mb_strlen($suffix)) . $suffix;
+                }
+            }
             $stmt_sub_insert->execute([generate_uuid_v4(), $cid, $cidnum, $cname, $cshort, $cdesc, $cvis, $cat_uuid]);
         }
         $course_subject_name_map[$cid] = $cname;
@@ -1441,7 +1476,6 @@ try {
     }
 
     // 2.5. SINKRONISASI BANK SOAL MOODLE (mdl_question + mdl_question_versions -> Question)
-    $dbman = $DB->get_manager();
     $question_count = 0;
     $questions_by_moodle_id = [];
     $answer_keys_by_moodle_id = [];
@@ -1862,6 +1896,7 @@ try {
             'config_saved' => !empty($cli_db_options['save-config']),
         ],
         'counts' => [
+            'categories' => $category_count,
             'courses' => $course_count,
             'classes' => $class_count,
             'students' => $user_count,
