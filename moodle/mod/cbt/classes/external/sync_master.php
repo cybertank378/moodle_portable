@@ -43,7 +43,7 @@ class sync_master extends external_api {
         return new external_function_parameters([
             'action' => new external_value(
                 PARAM_ALPHANUMEXT,
-                'Action: pull_all, pull_courses, pull_classes, pull_students, pull_exams, pull_questions, push_course, push_question, push_attempt_result, delete_entity, verify_user_credentials'
+                'Action: pull_all, pull_categories, pull_courses, pull_classes, pull_students, pull_exams, pull_questions, push_category, push_course, push_question, push_attempt_result, delete_entity, verify_user_credentials'
             ),
             'payload' => new external_value(PARAM_RAW, 'JSON payload', VALUE_DEFAULT, '{}'),
         ]);
@@ -59,8 +59,15 @@ class sync_master extends external_api {
         $act = $params['action'];
 
         switch ($act) {
+            case 'pull_categories':
+                $result = ['categories' => self::fetch_categories()];
+                break;
+
             case 'pull_courses':
-                $result = ['courses' => self::fetch_courses()];
+                $result = [
+                    'categories' => self::fetch_categories(),
+                    'courses' => self::fetch_courses(),
+                ];
                 break;
 
             case 'pull_classes':
@@ -98,6 +105,20 @@ class sync_master extends external_api {
             case 'pull_questions':
                 $result = ['questions' => self::fetch_questions()];
                 break;
+
+            case 'push_category':
+                \mod_cbt\observer::$suppress_webhook = true;
+                try {
+                    $res = self::upsert_category($data);
+                } finally {
+                    \mod_cbt\observer::$suppress_webhook = false;
+                }
+                return [
+                    'success' => $res['success'],
+                    'message' => $res['message'],
+                    'record_id' => (int)($res['category_id'] ?? 0),
+                    'data_json' => json_encode($res),
+                ];
 
             case 'push_course':
                 \mod_cbt\observer::$suppress_webhook = true;
@@ -170,6 +191,13 @@ class sync_master extends external_api {
                 $examuc = new manage_exam_schedule();
                 $errors = [];
 
+                $categories = [];
+                try {
+                    $categories = self::fetch_categories();
+                } catch (\Throwable $e) {
+                    $errors[] = self::format_exception('categories', $e);
+                }
+
                 $courses = [];
                 try {
                     $courses = self::fetch_courses();
@@ -235,6 +263,7 @@ class sync_master extends external_api {
                 }
 
                 $result = [
+                    'categories' => $categories,
                     'courses' => $courses,
                     'classes' => $classes,
                     'students' => $students,
@@ -263,8 +292,37 @@ class sync_master extends external_api {
     }
 
     /**
+     * Fetch all Moodle course categories and subcategories (visible and hidden)
+     * ordered by depth so parent categories always precede subcategories.
+     */
+    private static function fetch_categories(): array {
+        global $DB;
+
+        $records = $DB->get_records(
+            'course_categories',
+            null,
+            'depth ASC, sortorder ASC, id ASC',
+            'id, name, idnumber, parent, depth, visible, sortorder'
+        );
+
+        $list = [];
+        foreach ($records as $cat) {
+            $list[] = [
+                'id' => (int)$cat->id,
+                'name' => trim((string)$cat->name),
+                'id_number' => trim((string)($cat->idnumber ?? '')),
+                'parent_id' => (int)($cat->parent ?? 0),
+                'depth' => max(1, (int)($cat->depth ?? 1)),
+                'is_visible' => ((int)($cat->visible ?? 1) === 1),
+                'sort_order' => (int)($cat->sortorder ?? 0),
+            ];
+        }
+        return $list;
+    }
+
+    /**
      * Fetch all Moodle courses (both visible and hidden, excluding site course id=1)
-     * so Aksaventra CBT can manage course visibility bidirectionally.
+     * along with full Course Category (Induk) -> Subcategory hierarchy and visibility.
      */
     private static function fetch_courses(): array {
         global $DB;
@@ -274,27 +332,63 @@ class sync_master extends external_api {
             'id > 1',
             null,
             'fullname ASC',
-            'id, category, fullname, shortname, summary, visible'
+            'id, category, fullname, shortname, idnumber, summary, visible'
         );
 
-        $categories = [];
+        $catById = [];
         try {
-            $categories = $DB->get_records_menu('course_categories', null, '', 'id, name');
+            $catRecords = $DB->get_records(
+                'course_categories',
+                null,
+                'depth ASC, id ASC',
+                'id, name, parent, depth, visible'
+            );
+            foreach ($catRecords as $cr) {
+                $catById[(int)$cr->id] = $cr;
+            }
         } catch (\Throwable $e) {
-            $categories = [];
+            $catById = [];
         }
 
         $courses = [];
         foreach ($records as $c) {
             $catid = (int)($c->category ?? 0);
+            $catObj = $catById[$catid] ?? null;
+            $parentCatId = ($catObj && !empty($catObj->parent)) ? (int)$catObj->parent : 0;
+            $parentCatObj = ($parentCatId > 0 && isset($catById[$parentCatId])) ? $catById[$parentCatId] : null;
+
+            $courseVisible = ((int)($c->visible ?? 1) === 1);
+            $catVisible = $catObj ? ((int)($catObj->visible ?? 1) === 1) : true;
+            $parentVisible = $parentCatObj ? ((int)($parentCatObj->visible ?? 1) === 1) : true;
+
+            // Walk all ancestors to compute true Moodle effective visibility for students
+            $ancestorsVisible = true;
+            $cursor = $catObj;
+            $guard = 0;
+            while ($cursor && $guard < 10) {
+                if ((int)($cursor->visible ?? 1) !== 1) {
+                    $ancestorsVisible = false;
+                    break;
+                }
+                $nextParent = (int)($cursor->parent ?? 0);
+                $cursor = ($nextParent > 0 && isset($catById[$nextParent])) ? $catById[$nextParent] : null;
+                $guard++;
+            }
+
             $courses[] = [
                 'id' => (int)$c->id,
                 'name' => $c->fullname,
                 'short_name' => $c->shortname,
+                'course_id_number' => trim((string)($c->idnumber ?? '')),
                 'description' => strip_tags((string)($c->summary ?? '')),
-                'is_visible' => ((int)($c->visible ?? 1) === 1),
+                'is_visible' => $courseVisible,
+                'effective_visible' => ($courseVisible && $ancestorsVisible),
                 'category_id' => $catid,
-                'category_name' => (string)($categories[$catid] ?? ''),
+                'category_name' => $catObj ? trim((string)$catObj->name) : '',
+                'category_visible' => $catVisible,
+                'parent_category_id' => $parentCatId,
+                'parent_category_name' => $parentCatObj ? trim((string)$parentCatObj->name) : '',
+                'parent_category_visible' => $parentVisible,
             ];
         }
         return $courses;
@@ -602,7 +696,155 @@ class sync_master extends external_api {
     }
 
     /**
-     * Create or update a Moodle course from Next.js Subject.
+     * Create or update a Moodle Course Category (Induk) or Subcategory,
+     * including Moodle Hide/Unhide visibility propagation.
+     */
+    private static function upsert_category(array $data): array {
+        global $DB, $CFG;
+        require_once($CFG->dirroot . '/course/lib.php');
+
+        $moodleCatId = (int)($data['moodle_category_id'] ?? 0);
+        $name = trim((string)($data['name'] ?? ''));
+        $idnumber = trim((string)($data['id_number'] ?? ''));
+        $parentMoodleId = max(0, (int)($data['parent_moodle_id'] ?? 0));
+        if ($parentMoodleId > 0 && !$DB->record_exists('course_categories', ['id' => $parentMoodleId])) {
+            $parentMoodleId = 0;
+        }
+
+        $hasVisibleFlag = array_key_exists('is_visible', $data) || array_key_exists('visible', $data);
+        $rawVisible = array_key_exists('is_visible', $data)
+            ? $data['is_visible']
+            : ($data['visible'] ?? 1);
+        $visibleInt = (!empty($rawVisible) && $rawVisible !== '0' && $rawVisible !== 'false') ? 1 : 0;
+
+        $existing = null;
+        if ($moodleCatId > 0) {
+            $existing = $DB->get_record('course_categories', ['id' => $moodleCatId]);
+        }
+        if (!$existing && $name !== '') {
+            $existing = $DB->get_record(
+                'course_categories',
+                ['name' => $name, 'parent' => $parentMoodleId],
+                '*',
+                IGNORE_MULTIPLE
+            );
+        }
+
+        if ($existing) {
+            $catId = (int)$existing->id;
+            $updateFields = [];
+            if ($name !== '') {
+                $updateFields['name'] = $name;
+            }
+            if (array_key_exists('id_number', $data)) {
+                $updateFields['idnumber'] = $idnumber;
+            }
+            if (array_key_exists('parent_moodle_id', $data) && $parentMoodleId !== $catId) {
+                $updateFields['parent'] = $parentMoodleId;
+            }
+
+            try {
+                if (class_exists('\core_course_category')) {
+                    $catObj = \core_course_category::get($catId, MUST_EXIST, true);
+                    if (!empty($updateFields)) {
+                        $catObj->update($updateFields);
+                    }
+                    if ($hasVisibleFlag) {
+                        if ($visibleInt === 1 && !(int)$catObj->visible) {
+                            $catObj->show();
+                        } else if ($visibleInt === 0 && (int)$catObj->visible) {
+                            $catObj->hide();
+                        }
+                    }
+                } else {
+                    throw new \RuntimeException('core_course_category unavailable');
+                }
+            } catch (\Throwable $e) {
+                if ($name !== '') {
+                    $existing->name = $name;
+                }
+                if (array_key_exists('id_number', $data)) {
+                    $existing->idnumber = $idnumber;
+                }
+                if ($hasVisibleFlag) {
+                    $existing->visible = $visibleInt;
+                    $existing->visibleold = $visibleInt;
+                }
+                $existing->timemodified = time();
+                $DB->update_record('course_categories', $existing);
+                if (class_exists('\cache_helper')) {
+                    \cache_helper::purge_by_event('changesincoursecat');
+                    \cache_helper::purge_by_event('changesincourse');
+                }
+            }
+
+            return [
+                'success' => true,
+                'category_id' => $catId,
+                'is_visible' => $hasVisibleFlag ? ($visibleInt === 1) : ((int)$existing->visible === 1),
+                'message' => "Kategori {$existing->name} diperbarui di Moodle.",
+            ];
+        }
+
+        if ($name === '') {
+            return [
+                'success' => false,
+                'category_id' => 0,
+                'message' => 'Nama kategori wajib diisi.',
+            ];
+        }
+
+        $createdId = 0;
+        try {
+            if (class_exists('\core_course_category')) {
+                $created = \core_course_category::create([
+                    'name' => $name,
+                    'idnumber' => $idnumber,
+                    'parent' => $parentMoodleId,
+                    'visible' => $hasVisibleFlag ? $visibleInt : 1,
+                ]);
+                $createdId = (int)$created->id;
+                if ($hasVisibleFlag && $visibleInt === 0 && (int)$created->visible === 1) {
+                    $created->hide();
+                }
+            } else {
+                throw new \RuntimeException('core_course_category unavailable');
+            }
+        } catch (\Throwable $e) {
+            $parentRec = $parentMoodleId > 0 ? $DB->get_record('course_categories', ['id' => $parentMoodleId]) : null;
+            $now = time();
+            $catrec = new \stdClass();
+            $catrec->name = $name;
+            $catrec->idnumber = $idnumber;
+            $catrec->description = '';
+            $catrec->descriptionformat = FORMAT_HTML;
+            $catrec->parent = $parentRec ? (int)$parentRec->id : 0;
+            $catrec->sortorder = 10000;
+            $catrec->coursecount = 0;
+            $catrec->visible = $hasVisibleFlag ? $visibleInt : 1;
+            $catrec->visibleold = $catrec->visible;
+            $catrec->timemodified = $now;
+            $catrec->depth = $parentRec ? ((int)$parentRec->depth + 1) : 1;
+            $catrec->path = $parentRec ? ((string)$parentRec->path) : '';
+            $createdId = (int)$DB->insert_record('course_categories', $catrec);
+            $catrec->id = $createdId;
+            $catrec->path = ($parentRec ? rtrim((string)$parentRec->path, '/') : '') . '/' . $createdId;
+            $DB->update_record('course_categories', $catrec);
+            if (function_exists('fix_course_sortorder')) {
+                fix_course_sortorder();
+            }
+        }
+
+        return [
+            'success' => true,
+            'category_id' => $createdId,
+            'is_visible' => $hasVisibleFlag ? ($visibleInt === 1) : true,
+            'message' => "Kategori {$name} berhasil dibuat di Moodle.",
+        ];
+    }
+
+    /**
+     * Create or update a Moodle course from Next.js Subject with Category/Subcategory and Course ID (idnumber).
      */
     private static function upsert_course(array $data): array {
         global $DB, $CFG;
@@ -614,20 +856,53 @@ class sync_master extends external_api {
             throw new \moodle_exception('invalidcourse', 'error');
         }
 
+        $courseIdNumber = trim((string)($data['course_id_number'] ?? ($data['idnumber'] ?? '')));
         $shortname = trim((string)($data['short_name'] ?? ''));
         if ($shortname === '') {
-            $shortname = strtoupper(preg_replace('/[^A-Za-z0-9]+/', '-', $name));
+            $shortname = $courseIdNumber !== ''
+                ? $courseIdNumber
+                : strtoupper(preg_replace('/[^A-Za-z0-9]+/', '-', $name));
+        }
+
+        // Resolve target Moodle Category / Subcategory ID if provided.
+        $targetCategoryId = (int)($data['moodle_category_id'] ?? ($data['category_id'] ?? 0));
+        if ($targetCategoryId > 0 && !$DB->record_exists('course_categories', ['id' => $targetCategoryId])) {
+            $targetCategoryId = 0;
+        }
+        if ($targetCategoryId <= 0) {
+            $parentCatName = trim((string)($data['parent_category_name'] ?? ''));
+            $subCatName = trim((string)($data['subcategory_name'] ?? ($data['category_name'] ?? '')));
+            $parentCatId = 0;
+            if ($parentCatName !== '') {
+                $pRes = self::upsert_category([
+                    'name' => $parentCatName,
+                    'parent_moodle_id' => 0,
+                ]);
+                $parentCatId = (int)($pRes['category_id'] ?? 0);
+            }
+            if ($subCatName !== '') {
+                $sRes = self::upsert_category([
+                    'name' => $subCatName,
+                    'parent_moodle_id' => $parentCatId,
+                ]);
+                $targetCategoryId = (int)($sRes['category_id'] ?? 0);
+            } else if ($parentCatId > 0) {
+                $targetCategoryId = $parentCatId;
+            }
         }
 
         $existing = null;
         if ($moodleCourseId > 1) {
             $existing = $DB->get_record('course', ['id' => $moodleCourseId]);
         }
-        if (!$existing) {
-            $existing = $DB->get_record('course', ['fullname' => $name]);
+        if (!$existing && $courseIdNumber !== '') {
+            $existing = $DB->get_record('course', ['idnumber' => $courseIdNumber], '*', IGNORE_MULTIPLE);
         }
         if (!$existing) {
-            $existing = $DB->get_record('course', ['shortname' => $shortname]);
+            $existing = $DB->get_record('course', ['fullname' => $name], '*', IGNORE_MULTIPLE);
+        }
+        if (!$existing) {
+            $existing = $DB->get_record('course', ['shortname' => $shortname], '*', IGNORE_MULTIPLE);
         }
 
         $hasVisibleFlag = array_key_exists('is_visible', $data) || array_key_exists('visible', $data);
@@ -643,6 +918,12 @@ class sync_master extends external_api {
             if (!empty($data['short_name'])) {
                 $courseupdate->shortname = $shortname;
             }
+            if (array_key_exists('course_id_number', $data) || array_key_exists('idnumber', $data)) {
+                $courseupdate->idnumber = $courseIdNumber;
+            }
+            if ($targetCategoryId > 0) {
+                $courseupdate->category = $targetCategoryId;
+            }
             if (array_key_exists('description', $data)) {
                 $courseupdate->summary = (string)$data['description'];
             }
@@ -657,6 +938,12 @@ class sync_master extends external_api {
                 $existing->fullname = $name;
                 if (!empty($data['short_name'])) {
                     $existing->shortname = $shortname;
+                }
+                if (array_key_exists('course_id_number', $data) || array_key_exists('idnumber', $data)) {
+                    $existing->idnumber = $courseIdNumber;
+                }
+                if ($targetCategoryId > 0) {
+                    $existing->category = $targetCategoryId;
                 }
                 $existing->summary = (string)($data['description'] ?? $existing->summary);
                 if ($hasVisibleFlag) {
@@ -675,18 +962,27 @@ class sync_master extends external_api {
             return [
                 'success' => true,
                 'course_id' => (int)$existing->id,
+                'category_id' => $targetCategoryId > 0 ? $targetCategoryId : (int)$existing->category,
                 'message' => "Mata pelajaran {$name} diperbarui di Moodle.",
             ];
         }
 
         // Ensure a valid category exists
-        $category = $DB->get_record_sql('SELECT id FROM {course_categories} ORDER BY id ASC', [], IGNORE_MULTIPLE);
-        $categoryid = $category ? (int)$category->id : 1;
+        if ($targetCategoryId <= 0) {
+            $category = $DB->get_record_sql('SELECT id FROM {course_categories} ORDER BY id ASC', [], IGNORE_MULTIPLE);
+            $targetCategoryId = $category ? (int)$category->id : 1;
+        }
+
+        $uniqueShortname = $shortname;
+        if ($DB->record_exists('course', ['shortname' => $uniqueShortname])) {
+            $uniqueShortname = $shortname . '-' . substr((string)time(), -4);
+        }
 
         $coursedata = new \stdClass();
-        $coursedata->category = $categoryid;
+        $coursedata->category = $targetCategoryId;
         $coursedata->fullname = $name;
-        $coursedata->shortname = $shortname . '-' . substr((string)time(), -4);
+        $coursedata->shortname = $uniqueShortname;
+        $coursedata->idnumber = $courseIdNumber;
         $coursedata->summary = (string)($data['description'] ?? '');
         $coursedata->summaryformat = FORMAT_HTML;
         $coursedata->format = 'topics';
@@ -698,6 +994,7 @@ class sync_master extends external_api {
         return [
             'success' => true,
             'course_id' => (int)$created->id,
+            'category_id' => (int)$created->category,
             'message' => "Mata pelajaran {$name} berhasil dibuat di Moodle.",
         ];
     }
@@ -1391,6 +1688,20 @@ class sync_master extends external_api {
                     delete_user($user);
                 }
                 return ['success' => true, 'message' => "User #{$moodleid} dihapus dari Moodle."];
+
+            case 'category':
+                if ($moodleid > 0) {
+                    require_once($CFG->dirroot . '/course/lib.php');
+                    if (class_exists('\core_course_category')) {
+                        $catObj = \core_course_category::get($moodleid, IGNORE_MISSING, true);
+                        if ($catObj) {
+                            $catObj->delete_full(false);
+                        }
+                    } else {
+                        $DB->delete_records('course_categories', ['id' => $moodleid]);
+                    }
+                }
+                return ['success' => true, 'message' => "Kategori #{$moodleid} dihapus dari Moodle."];
 
             case 'course':
                 if ($moodleid > 1) {

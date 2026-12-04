@@ -43,7 +43,7 @@ $is_direct_cli = (
 
 $sync_help_text = "Aksaventra CBT Synchronization Bridge (HTTP Webhook Remote & Direct MariaDB / PostgreSQL).
 
-Opsi Mode Remote (Next.js di server berbeda — TANPA koneksi database langsung):
+Opsi Mode Remote (Next.js di server berbeda, TANPA koneksi database langsung):
   -h, --help                   Tampilkan bantuan ini.
       --remote                 Trigger sinkronisasi lintas server via HTTP/HTTPS Webhook ke Next.js
       --via-webhook            (alias dari --remote). Tidak memerlukan koneksi DB maupun PHP di Next.js.
@@ -70,7 +70,7 @@ Opsi Koneksi Database CBT Langsung (Single-Server / Remote DB via LAN/VPN):
       --skip-create-db         Lewati CREATE DATABASE (berguna untuk managed/remote DB terbatas).
       --save-config            Simpan konfigurasi (portal_url/webhook_secret atau remote DB) ke mod_cbt.
 
-Contoh (2 Server Terpisah via HTTPS Webhook — direkomendasikan):
+Contoh (2 Server Terpisah via HTTPS Webhook, direkomendasikan):
   sudo -u www-data php cli/sync.php --remote
   sudo -u www-data php cli/sync.php --remote --portal-url=https://cbt.sekolah.sch.id --webhook-secret=SECRET --save-config
 
@@ -197,8 +197,8 @@ if ($is_direct_cli) {
 
         $webhook_endpoint = $portal_url . '/api/sync/moodle-webhook';
         $payload = json_encode([
-            'entity' => 'user',
-            'action' => 'updated',
+            'entity' => 'all',
+            'action' => 'manual',
             'objectId' => $admin_id,
             'extra' => [
                 'source' => 'moodle_cli_sync_remote',
@@ -777,18 +777,42 @@ try {
         }
 
         $pdo->exec("
+            CREATE TABLE IF NOT EXISTS \"CourseCategory\" (
+                \"id\" VARCHAR(191) NOT NULL PRIMARY KEY,
+                \"moodleCategoryId\" INTEGER NULL UNIQUE,
+                \"name\" VARCHAR(191) NOT NULL,
+                \"idNumber\" VARCHAR(191) NULL,
+                \"parentId\" VARCHAR(191) NULL,
+                \"depth\" INTEGER NOT NULL DEFAULT 1,
+                \"isVisible\" BOOLEAN NOT NULL DEFAULT TRUE,
+                \"sortOrder\" INTEGER NOT NULL DEFAULT 0,
+                \"createdAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                \"updatedAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                CONSTRAINT \"CourseCategory_parentId_fkey\" FOREIGN KEY (\"parentId\") REFERENCES \"CourseCategory\" (\"id\") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS \"CourseCategory_parentId_isVisible_idx\" ON \"CourseCategory\" (\"parentId\", \"isVisible\");
+            CREATE INDEX IF NOT EXISTS \"CourseCategory_name_idx\" ON \"CourseCategory\" (\"name\");
+        ");
+
+        $pdo->exec("
             CREATE TABLE IF NOT EXISTS \"Subject\" (
                 \"id\" VARCHAR(191) NOT NULL PRIMARY KEY,
                 \"moodleCourseId\" INTEGER NULL UNIQUE,
+                \"courseIdNumber\" VARCHAR(191) NULL,
                 \"name\" VARCHAR(191) NOT NULL UNIQUE,
                 \"shortName\" VARCHAR(191) NULL,
                 \"description\" VARCHAR(191) NULL,
                 \"isVisible\" BOOLEAN NOT NULL DEFAULT TRUE,
+                \"categoryId\" VARCHAR(191) NULL,
                 \"createdAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-                \"updatedAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+                \"updatedAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                CONSTRAINT \"Subject_categoryId_fkey\" FOREIGN KEY (\"categoryId\") REFERENCES \"CourseCategory\" (\"id\") ON DELETE SET NULL ON UPDATE CASCADE
             );
         ");
         $pdo->exec("ALTER TABLE \"Subject\" ADD COLUMN IF NOT EXISTS \"isVisible\" BOOLEAN NOT NULL DEFAULT TRUE;");
+        $pdo->exec("ALTER TABLE \"Subject\" ADD COLUMN IF NOT EXISTS \"courseIdNumber\" VARCHAR(191) NULL;");
+        $pdo->exec("ALTER TABLE \"Subject\" ADD COLUMN IF NOT EXISTS \"categoryId\" VARCHAR(191) NULL;");
+        $pdo->exec("CREATE INDEX IF NOT EXISTS \"Subject_categoryId_isVisible_idx\" ON \"Subject\" (\"categoryId\", \"isVisible\");");
 
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS \"Question\" (
@@ -939,20 +963,50 @@ try {
 
         // Ensure core Prisma tables exist if not yet migrated
         $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `CourseCategory` (
+                `id` VARCHAR(191) NOT NULL PRIMARY KEY,
+                `moodleCategoryId` INT NULL UNIQUE,
+                `name` VARCHAR(191) NOT NULL,
+                `idNumber` VARCHAR(191) NULL,
+                `parentId` VARCHAR(191) NULL,
+                `depth` INT NOT NULL DEFAULT 1,
+                `isVisible` TINYINT(1) NOT NULL DEFAULT 1,
+                `sortOrder` INT NOT NULL DEFAULT 0,
+                `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                `updatedAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+                INDEX `CourseCategory_parentId_isVisible_idx` (`parentId`, `isVisible`),
+                INDEX `CourseCategory_name_idx` (`name`),
+                CONSTRAINT `CourseCategory_parentId_fkey` FOREIGN KEY (`parentId`) REFERENCES `CourseCategory` (`id`) ON DELETE SET NULL ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
+
+        $pdo->exec("
             CREATE TABLE IF NOT EXISTS `Subject` (
                 `id` VARCHAR(191) NOT NULL PRIMARY KEY,
                 `moodleCourseId` INT NULL UNIQUE,
+                `courseIdNumber` VARCHAR(191) NULL,
                 `name` VARCHAR(191) NOT NULL UNIQUE,
                 `shortName` VARCHAR(191) NULL,
                 `description` VARCHAR(191) NULL,
                 `isVisible` TINYINT(1) NOT NULL DEFAULT 1,
+                `categoryId` VARCHAR(191) NULL,
                 `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-                `updatedAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+                `updatedAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+                INDEX `Subject_categoryId_isVisible_idx` (`categoryId`, `isVisible`),
+                CONSTRAINT `Subject_categoryId_fkey` FOREIGN KEY (`categoryId`) REFERENCES `CourseCategory` (`id`) ON DELETE SET NULL ON UPDATE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         ");
         $stmt_has_is_visible = $pdo->query("SHOW COLUMNS FROM `Subject` LIKE 'isVisible'");
         if (!$stmt_has_is_visible->fetch()) {
             $pdo->exec("ALTER TABLE `Subject` ADD COLUMN `isVisible` TINYINT(1) NOT NULL DEFAULT 1 AFTER `description`");
+        }
+        $stmt_has_cidnum = $pdo->query("SHOW COLUMNS FROM `Subject` LIKE 'courseIdNumber'");
+        if (!$stmt_has_cidnum->fetch()) {
+            $pdo->exec("ALTER TABLE `Subject` ADD COLUMN `courseIdNumber` VARCHAR(191) NULL AFTER `moodleCourseId`");
+        }
+        $stmt_has_catid = $pdo->query("SHOW COLUMNS FROM `Subject` LIKE 'categoryId'");
+        if (!$stmt_has_catid->fetch()) {
+            $pdo->exec("ALTER TABLE `Subject` ADD COLUMN `categoryId` VARCHAR(191) NULL AFTER `isVisible`");
         }
 
         $pdo->exec("
@@ -1092,14 +1146,63 @@ try {
         return $is_pgsql ? ($val ? 'true' : 'false') : ($val ? 1 : 0);
     };
 
-    // 0. SINKRONISASI MATA PELAJARAN (COURSE -> Subject, termasuk course tersembunyi untuk sinkronisasi dua arah)
-    $courses = $DB->get_records_select('course', 'id > 1', null, 'fullname ASC', 'id, fullname, shortname, summary, visible');
+    // 0a. SINKRONISASI KATEGORI & SUBKATEGORI COURSE (MDL_COURSE_CATEGORIES -> CourseCategory)
+    $category_uuid_by_moodle_id = [];
+    $category_count = 0;
+    if ($dbman->table_exists('course_categories')) {
+        $moodle_cats = $DB->get_records(
+            'course_categories',
+            null,
+            'depth ASC, sortorder ASC, id ASC',
+            'id, name, idnumber, parent, depth, visible, sortorder'
+        );
+        $stmt_cat_select = $prepare_sql("SELECT `id` FROM `CourseCategory` WHERE `moodleCategoryId` = ? LIMIT 1");
+        $stmt_cat_select_name = $prepare_sql("SELECT `id` FROM `CourseCategory` WHERE `name` = ? AND (`parentId` = ? OR (`parentId` IS NULL AND ? IS NULL)) LIMIT 1");
+        $stmt_cat_update = $prepare_sql("UPDATE `CourseCategory` SET `moodleCategoryId` = ?, `name` = ?, `idNumber` = ?, `parentId` = ?, `depth` = ?, `isVisible` = ?, `sortOrder` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
+        $stmt_cat_insert = $prepare_sql("INSERT INTO `CourseCategory` (`id`, `moodleCategoryId`, `name`, `idNumber`, `parentId`, `depth`, `isVisible`, `sortOrder`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
+
+        foreach ($moodle_cats as $cat) {
+            $cat_moodle_id = (int)$cat->id;
+            $cat_name = mb_substr(trim((string)$cat->name), 0, 190);
+            if ($cat_name === '') {
+                continue;
+            }
+            $cat_idnum = mb_substr(trim((string)($cat->idnumber ?? '')), 0, 190) ?: null;
+            $parent_moodle = (int)($cat->parent ?? 0);
+            $parent_uuid = ($parent_moodle > 0 && isset($category_uuid_by_moodle_id[$parent_moodle]))
+                ? $category_uuid_by_moodle_id[$parent_moodle]
+                : null;
+            $cat_depth = max(1, (int)($cat->depth ?? 1));
+            $cat_vis = $to_db_bool((int)($cat->visible ?? 1) === 1);
+            $cat_sort = (int)($cat->sortorder ?? 0);
+
+            $stmt_cat_select->execute([$cat_moodle_id]);
+            $crow = $stmt_cat_select->fetch();
+            if (!$crow) {
+                $stmt_cat_select_name->execute([$cat_name, $parent_uuid, $parent_uuid]);
+                $crow = $stmt_cat_select_name->fetch();
+            }
+
+            if ($crow) {
+                $cat_uuid = $crow['id'];
+                $stmt_cat_update->execute([$cat_moodle_id, $cat_name, $cat_idnum, $parent_uuid, $cat_depth, $cat_vis, $cat_sort, $cat_uuid]);
+            } else {
+                $cat_uuid = generate_uuid_v4();
+                $stmt_cat_insert->execute([$cat_uuid, $cat_moodle_id, $cat_name, $cat_idnum, $parent_uuid, $cat_depth, $cat_vis, $cat_sort]);
+            }
+            $category_uuid_by_moodle_id[$cat_moodle_id] = $cat_uuid;
+            $category_count++;
+        }
+    }
+
+    // 0b. SINKRONISASI MATA PELAJARAN (COURSE -> Subject, termasuk course tersembunyi, courseIdNumber, & categoryId)
+    $courses = $DB->get_records_select('course', 'id > 1', null, 'fullname ASC', 'id, category, fullname, shortname, idnumber, summary, visible');
     $course_count = 0;
     $course_subject_name_map = []; // moodle course id => resolved unique Subject.name
     $stmt_sub_select = $prepare_sql("SELECT `id` FROM `Subject` WHERE `moodleCourseId` = ? OR `name` = ? LIMIT 1");
     $stmt_sub_name_check = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? AND `id` <> ? LIMIT 1");
-    $stmt_sub_update = $prepare_sql("UPDATE `Subject` SET `moodleCourseId` = ?, `name` = ?, `shortName` = ?, `description` = ?, `isVisible` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
-    $stmt_sub_insert = $prepare_sql("INSERT INTO `Subject` (`id`, `moodleCourseId`, `name`, `shortName`, `description`, `isVisible`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
+    $stmt_sub_update = $prepare_sql("UPDATE `Subject` SET `moodleCourseId` = ?, `courseIdNumber` = ?, `name` = ?, `shortName` = ?, `description` = ?, `isVisible` = ?, `categoryId` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
+    $stmt_sub_insert = $prepare_sql("INSERT INTO `Subject` (`id`, `moodleCourseId`, `courseIdNumber`, `name`, `shortName`, `description`, `isVisible`, `categoryId`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
 
     foreach ($courses as $course) {
         $cid = (int)$course->id;
@@ -1108,8 +1211,13 @@ try {
             continue;
         }
         $cshort = mb_substr(trim((string)($course->shortname ?? '')), 0, 190) ?: null;
+        $cidnum = mb_substr(trim((string)($course->idnumber ?? '')), 0, 190) ?: null;
         $cdesc = mb_substr(trim(strip_tags((string)($course->summary ?? ''))), 0, 190) ?: null;
         $cvis = $to_db_bool((int)($course->visible ?? 1) === 1);
+        $moodle_cat_id = (int)($course->category ?? 0);
+        $cat_uuid = ($moodle_cat_id > 0 && isset($category_uuid_by_moodle_id[$moodle_cat_id]))
+            ? $category_uuid_by_moodle_id[$moodle_cat_id]
+            : null;
 
         $stmt_sub_select->execute([$cid, $cname]);
         $srow = $stmt_sub_select->fetch();
@@ -1119,9 +1227,9 @@ try {
                 $suffix = $cshort ? " ({$cshort})" : " (#{$cid})";
                 $cname = mb_substr($cname, 0, 190 - mb_strlen($suffix)) . $suffix;
             }
-            $stmt_sub_update->execute([$cid, $cname, $cshort, $cdesc, $cvis, $srow['id']]);
+            $stmt_sub_update->execute([$cid, $cidnum, $cname, $cshort, $cdesc, $cvis, $cat_uuid, $srow['id']]);
         } else {
-            $stmt_sub_insert->execute([generate_uuid_v4(), $cid, $cname, $cshort, $cdesc, $cvis]);
+            $stmt_sub_insert->execute([generate_uuid_v4(), $cid, $cidnum, $cname, $cshort, $cdesc, $cvis, $cat_uuid]);
         }
         $course_subject_name_map[$cid] = $cname;
         $course_count++;
@@ -1610,7 +1718,7 @@ try {
     // 3. SINKRONISASI SESI UJIAN (MIRROR SELURUH MOODLE QUIZ + MOD_CBT -> Exam)
     $cbt_count = 0;
     $exam_sync_errors = [];
-    if ($dbman->table_exists('cbt')) {
+    if ($dbman->table_exists('cbt') || $dbman->table_exists('quiz')) {
         if (!class_exists('\mod_cbt\domain\service\token_generator')) {
             require_once(__DIR__ . '/../classes/domain/service/token_generator.php');
         }
