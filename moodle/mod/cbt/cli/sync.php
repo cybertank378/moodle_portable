@@ -24,40 +24,118 @@
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
-define('CLI_SCRIPT', true);
-
-// Locate config.php
-$config_paths = [
-    __DIR__ . '/../../../../config.php',
-    __DIR__ . '/../../../config.php',
-    dirname(dirname(dirname(__DIR__))) . '/config.php',
-];
-
-$loaded = false;
-foreach ($config_paths as $p) {
-    if (file_exists($p)) {
-        require_once($p);
-        $loaded = true;
-        break;
-    }
+if (!defined('CLI_SCRIPT')) {
+    define('CLI_SCRIPT', true);
 }
 
-if (!$loaded) {
-    fwrite(STDERR, "Error: config.php Moodle tidak ditemukan.\n");
-    exit(1);
+// Locate config.php if not already loaded (e.g. when invoked standalone vs included from autoconfig.php)
+if (!defined('MOODLE_INTERNAL')) {
+    $config_paths = [
+        __DIR__ . '/../../../../config.php',
+        __DIR__ . '/../../../config.php',
+        dirname(dirname(dirname(__DIR__))) . '/config.php',
+    ];
+
+    $loaded = false;
+    foreach ($config_paths as $p) {
+        if (file_exists($p)) {
+            require_once($p);
+            $loaded = true;
+            break;
+        }
+    }
+
+    if (!$loaded) {
+        fwrite(STDERR, "Error: config.php Moodle tidak ditemukan.\n");
+        exit(1);
+    }
 }
 
 require_once($CFG->libdir . '/clilib.php');
 
 global $DB, $CFG;
 
-function generate_uuid_v4(): string {
-    $data = random_bytes(16);
-    $data[6] = chr((ord($data[6]) & 0x0f) | 0x40); // version 4
-    $data[8] = chr((ord($data[8]) & 0x3f) | 0x80); // variant RFC 4122
-    return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
+$is_direct_cli = (
+    PHP_SAPI === 'cli'
+    && isset($_SERVER['SCRIPT_FILENAME'])
+    && realpath((string)$_SERVER['SCRIPT_FILENAME']) === realpath(__FILE__)
+);
+
+$cli_db_options = [];
+if ($is_direct_cli) {
+    list($parsed_cli, $unrecognized) = cli_get_params(
+        [
+            'help' => false,
+            'db-url' => null,
+            'db-driver' => null,
+            'db-host' => null,
+            'db-port' => null,
+            'db-name' => null,
+            'db-user' => null,
+            'db-pass' => null,
+            'db-sslmode' => null,
+            'db-ssl-ca' => null,
+            'db-schema' => null,
+            'db-timeout' => null,
+            'env-file' => null,
+            'skip-create-db' => false,
+            'save-config' => false,
+        ],
+        [
+            'h' => 'help',
+        ]
+    );
+
+    if (!empty($unrecognized)) {
+        $unrecognized_str = implode("\n  ", $unrecognized);
+        cli_error(get_string('cliunknowoption', 'admin', $unrecognized_str));
+    }
+
+    if (!empty($parsed_cli['help'])) {
+        $help = "Aksaventra CBT Direct Database Synchronization Bridge (Local & Remote MariaDB / PostgreSQL).
+
+Opsi Koneksi Database CBT (Remote / Lokal):
+  -h, --help                   Tampilkan bantuan ini.
+      --db-url=<URL>           DSN URL lengkap database CBT remote/lokal, contoh:
+                               postgresql://user:pass@10.0.0.5:5432/aksaventra_cbt?sslmode=require
+                               mysql://user:pass@10.0.0.5:3306/aksaventra_cbt?ssl-mode=REQUIRED
+      --db-driver=<DRIVER>     Driver database: mariadb, mysql, postgresql, atau pgsql.
+      --db-host=<HOST>         Host/IP database CBT remote atau lokal.
+      --db-port=<PORT>         Port database (default: 3306 untuk MariaDB, 5432 untuk PostgreSQL).
+      --db-name=<NAME>         Nama database CBT target (default: aksaventra_cbt).
+      --db-user=<USER>         Username database CBT target.
+      --db-pass=<PASS>         Password database CBT target.
+      --db-sslmode=<MODE>      Mode TLS/SSL (disable, prefer, require, verify-ca, verify-full).
+      --db-ssl-ca=<PATH>       Path sertifikat CA TLS untuk koneksi remote DB terenkripsi.
+      --db-schema=<SCHEMA>     Schema PostgreSQL target (default: public).
+      --db-timeout=<SECONDS>   Batas waktu koneksi TCP dalam detik (default: 15).
+      --env-file=<PATH>        Path file .env Aksaventra CBT (opsional).
+      --skip-create-db         Lewati CREATE DATABASE (berguna untuk managed/remote DB terbatas).
+      --save-config            Simpan konfigurasi remote DB ke plugin mod_cbt agar otomatis dipakai
+                               pada eksekusi sync.php berikutnya.
+
+Environment Variables yang didukung:
+  CBT_DB_URL / CBT_DATABASE_URL, CBT_DB_DRIVER, CBT_DB_HOST, CBT_DB_PORT, CBT_DB_NAME,
+  CBT_DB_USER, CBT_DB_PASS, CBT_DB_SSLMODE, CBT_DB_SSL_CA, CBT_DB_SCHEMA,
+  CBT_DB_TIMEOUT, CBT_DB_SKIP_CREATE, CBT_ENV_PATH.
+";
+        cli_writeln($help);
+        exit(0);
+    }
+
+    $cli_db_options = $parsed_cli;
 }
 
+if (!function_exists('generate_uuid_v4')) {
+    function generate_uuid_v4(): string {
+        $data = random_bytes(16);
+        $data[6] = chr((ord($data[6]) & 0x0f) | 0x40); // version 4
+        $data[8] = chr((ord($data[8]) & 0x3f) | 0x80); // variant RFC 4122
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
+    }
+}
+
+if (!function_exists('clean_moodle_question_html')) {
 function clean_moodle_question_html(string $raw_html, string $filearea = 'questiontext', int $itemid = 0): string {
     global $DB;
     $html = trim($raw_html);
@@ -119,37 +197,423 @@ function clean_moodle_question_html(string $raw_html, string $filearea = 'questi
 
     return $html;
 }
+}
+
+/**
+ * Parse a Next.js .env file into a simple key => value map (strips surrounding quotes).
+ */
+if (!function_exists('parse_cbt_dotenv_file')) {
+function parse_cbt_dotenv_file(string $path): array {
+    if (!is_file($path) || !is_readable($path)) {
+        return [];
+    }
+    $lines = file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if (!is_array($lines)) {
+        return [];
+    }
+    $vars = [];
+    foreach ($lines as $line) {
+        $trimmed = trim($line);
+        if ($trimmed === '' || $trimmed[0] === '#') {
+            continue;
+        }
+        $eq = strpos($trimmed, '=');
+        if ($eq === false) {
+            continue;
+        }
+        $key = trim(substr($trimmed, 0, $eq));
+        $val = trim(substr($trimmed, $eq + 1));
+        if ($key === '') {
+            continue;
+        }
+        if (strlen($val) >= 2 && (
+            ($val[0] === '"' && $val[strlen($val) - 1] === '"') ||
+            ($val[0] === "'" && $val[strlen($val) - 1] === "'")
+        )) {
+            $val = substr($val, 1, -1);
+        }
+        $vars[$key] = $val;
+    }
+    return $vars;
+}
+}
+
+if (!function_exists('is_cbt_remote_db_host')) {
+    function is_cbt_remote_db_host(string $host): bool {
+        $norm = strtolower(trim($host, " \t\n\r\0\x0B[]"));
+        return !in_array($norm, ['', 'localhost', '127.0.0.1', '::1'], true);
+    }
+}
+
+/**
+ * Resolve Aksaventra CBT database target dynamically across Local & Remote MariaDB / PostgreSQL.
+ * Priority:
+ *  1. Explicit CLI options (--db-url, --db-driver, --db-host, --db-port, --db-name, --db-user, --db-pass, --db-sslmode, --db-ssl-ca, --db-schema)
+ *  2. Explicit environment variables (CBT_DB_URL / CBT_DATABASE_URL / CBT_DB_*)
+ *  3. Saved Moodle plugin config (mod_cbt: cbt_db_url / cbt_db_host / ...)
+ *  4. Active Aksaventra CBT .env (DATABASE_PROVIDER + DATABASE_URL / DATABASE_URL_PG / DATABASE_URL_MARIADB)
+ *  5. Moodle $CFG database settings fallback
+ */
+if (!function_exists('resolve_cbt_db_target')) {
+function resolve_cbt_db_target(object $cfg, array $cli_opts = []): array {
+    $cli_str = static function (string $key) use ($cli_opts): string {
+        if (!array_key_exists($key, $cli_opts) || $cli_opts[$key] === null || $cli_opts[$key] === false) {
+            return '';
+        }
+        return trim((string)$cli_opts[$key]);
+    };
+    $cli_has = static function (string $key) use ($cli_opts): bool {
+        return array_key_exists($key, $cli_opts) && $cli_opts[$key] !== null && $cli_opts[$key] !== false;
+    };
+    $plugin_cfg = static function (string $key): string {
+        if (!function_exists('get_config')) {
+            return '';
+        }
+        $val = get_config('mod_cbt', $key);
+        return ($val !== false && $val !== null) ? trim((string)$val) : '';
+    };
+
+    $cli_url = $cli_str('db-url');
+    $cli_driver = $cli_str('db-driver');
+    $env_url = trim((string)(getenv('CBT_DB_URL') ?: (getenv('CBT_DATABASE_URL') ?: '')));
+    $env_driver = trim((string)(getenv('CBT_DB_DRIVER') ?: ''));
+    $cfg_url = $plugin_cfg('cbt_db_url');
+    $cfg_driver = $plugin_cfg('cbt_db_driver');
+    $cfg_host = $plugin_cfg('cbt_db_host');
+    $source = 'moodle_cfg';
+
+    $dotenv = [];
+    $base_dir = dirname(dirname(dirname(__DIR__)));
+    $candidates = [];
+    $cli_env_file = $cli_str('env-file');
+    if ($cli_env_file !== '') {
+        $candidates[] = $cli_env_file;
+    }
+    $explicit_env = trim((string)(getenv('CBT_ENV_PATH') ?: ''));
+    if ($explicit_env !== '') {
+        $candidates[] = $explicit_env;
+    }
+    $cfg_env = $plugin_cfg('nextjs_env_path');
+    if ($cfg_env !== '') {
+        $candidates[] = $cfg_env;
+    }
+    $candidates[] = $base_dir . '/aksaventra-dist/.env';
+    $candidates[] = $base_dir . '/.aksaventra_rt/aksaventra-dist/.env';
+    $candidates[] = dirname($base_dir) . '/aksaventra-cbt/.env';
+    $candidates[] = 'D:/Project/Website/aksaventra-cbt/.env';
+
+    foreach ($candidates as $cand) {
+        if (is_file($cand) && is_readable($cand)) {
+            $dotenv = parse_cbt_dotenv_file($cand);
+            if (!empty($dotenv['DATABASE_URL']) || !empty($dotenv['DATABASE_PROVIDER'])) {
+                $source = $cand;
+                break;
+            }
+        }
+    }
+
+    $selected_url = '';
+    $driver = '';
+
+    if ($cli_url !== '') {
+        $selected_url = $cli_url;
+        $source = 'cli:--db-url';
+    } else if ($cli_driver !== '' || $cli_str('db-host') !== '') {
+        $driver = strtolower($cli_driver);
+        $source = 'cli:flags';
+    } else if ($env_url !== '') {
+        $selected_url = $env_url;
+        $source = 'env:CBT_DB_URL';
+    } else if ($env_driver !== '' || trim((string)(getenv('CBT_DB_HOST') ?: '')) !== '') {
+        $driver = strtolower($env_driver);
+        $source = 'env:CBT_DB_*';
+    } else if ($cfg_url !== '') {
+        $selected_url = $cfg_url;
+        $source = 'mod_cbt:cbt_db_url';
+    } else if ($cfg_host !== '' || $cfg_driver !== '') {
+        $driver = strtolower($cfg_driver);
+        $source = 'mod_cbt:cbt_db_config';
+    } else if (!empty($dotenv)) {
+        $dot_provider = strtolower(trim((string)($dotenv['DATABASE_PROVIDER'] ?? '')));
+        $dot_url = trim((string)($dotenv['DATABASE_URL'] ?? ''));
+        $dot_pg = trim((string)($dotenv['DATABASE_URL_PG'] ?? ''));
+        $dot_maria = trim((string)($dotenv['DATABASE_URL_MARIADB'] ?? ''));
+
+        if (in_array($dot_provider, ['pgsql', 'postgres', 'postgresql'], true)) {
+            $driver = 'postgresql';
+            $selected_url = (strpos(strtolower($dot_url), 'postgres') === 0)
+                ? $dot_url
+                : ((strpos(strtolower($dot_pg), 'postgres') === 0) ? $dot_pg : $dot_url);
+        } else if (in_array($dot_provider, ['mariadb', 'mysql'], true)) {
+            $driver = 'mariadb';
+            $selected_url = (strpos(strtolower($dot_url), 'mysql') === 0 || strpos(strtolower($dot_url), 'mariadb') === 0)
+                ? $dot_url
+                : (($dot_maria !== '') ? $dot_maria : $dot_url);
+        } else if ($dot_url !== '') {
+            $selected_url = $dot_url;
+        }
+    }
+
+    $parsed_parts = ($selected_url !== '') ? parse_url($selected_url) : false;
+    $url_query = [];
+    if (is_array($parsed_parts) && !empty($parsed_parts['query'])) {
+        parse_str((string)$parsed_parts['query'], $url_query);
+    }
+
+    if (is_array($parsed_parts) && !empty($parsed_parts['scheme'])) {
+        $scheme = strtolower((string)$parsed_parts['scheme']);
+        if (in_array($scheme, ['postgres', 'postgresql', 'pgsql'], true)) {
+            $driver = 'postgresql';
+        } else if (in_array($scheme, ['mysql', 'mariadb'], true)) {
+            $driver = 'mariadb';
+        }
+    }
+
+    // Allow explicit CLI/env driver override even when URL is inherited
+    if ($cli_driver !== '') {
+        $driver = strtolower($cli_driver);
+    } else if ($driver === '' && $env_driver !== '') {
+        $driver = strtolower($env_driver);
+    } else if ($driver === '' && $cfg_driver !== '') {
+        $driver = strtolower($cfg_driver);
+    }
+
+    if ($driver === '') {
+        $driver = !empty($cfg->dbtype) ? strtolower((string)$cfg->dbtype) : 'mariadb';
+    }
+    $is_pgsql = in_array($driver, ['pgsql', 'postgres', 'postgresql'], true);
+    $default_port = $is_pgsql ? 5432 : 3306;
+
+    $url_host = is_array($parsed_parts) && !empty($parsed_parts['host'])
+        ? trim((string)$parsed_parts['host'], '[]')
+        : '';
+    $url_port = is_array($parsed_parts) && !empty($parsed_parts['port']) ? (int)$parsed_parts['port'] : 0;
+    $url_user = is_array($parsed_parts) && isset($parsed_parts['user']) ? rawurldecode((string)$parsed_parts['user']) : '';
+    $url_pass = is_array($parsed_parts) && isset($parsed_parts['pass']) ? rawurldecode((string)$parsed_parts['pass']) : null;
+    $url_db = is_array($parsed_parts) && !empty($parsed_parts['path']) ? ltrim((string)$parsed_parts['path'], '/') : '';
+
+    $url_sslmode = '';
+    foreach (['sslmode', 'ssl-mode', 'ssl_mode', 'sslaccept', 'ssl'] as $qkey) {
+        if (isset($url_query[$qkey]) && trim((string)$url_query[$qkey]) !== '') {
+            $url_sslmode = trim((string)$url_query[$qkey]);
+            break;
+        }
+    }
+    $url_ssl_ca = '';
+    foreach (['sslrootcert', 'sslca', 'ssl-ca', 'ssl_ca'] as $qkey) {
+        if (isset($url_query[$qkey]) && trim((string)$url_query[$qkey]) !== '') {
+            $url_ssl_ca = trim((string)$url_query[$qkey]);
+            break;
+        }
+    }
+    $url_schema = isset($url_query['schema']) ? trim((string)$url_query['schema']) : '';
+    $url_timeout = isset($url_query['connect_timeout']) && is_numeric($url_query['connect_timeout'])
+        ? (int)$url_query['connect_timeout']
+        : 0;
+
+    $env_host = trim((string)(getenv('CBT_DB_HOST') ?: ''));
+    $env_port = trim((string)(getenv('CBT_DB_PORT') ?: ''));
+    $env_user = trim((string)(getenv('CBT_DB_USER') ?: ''));
+    $env_pass_raw = getenv('CBT_DB_PASS');
+    $env_name = trim((string)(getenv('CBT_DB_NAME') ?: ''));
+    $env_sslmode = trim((string)(getenv('CBT_DB_SSLMODE') ?: ''));
+    $env_ssl_ca = trim((string)(getenv('CBT_DB_SSL_CA') ?: ''));
+    $env_schema = trim((string)(getenv('CBT_DB_SCHEMA') ?: ''));
+    $env_timeout = trim((string)(getenv('CBT_DB_TIMEOUT') ?: ''));
+
+    $cfg_port = $plugin_cfg('cbt_db_port');
+    $cfg_user = $plugin_cfg('cbt_db_user');
+    $cfg_pass_val = function_exists('get_config') ? get_config('mod_cbt', 'cbt_db_pass') : false;
+    $cfg_name = $plugin_cfg('cbt_db_name');
+    $cfg_sslmode = $plugin_cfg('cbt_db_sslmode');
+    $cfg_ssl_ca = $plugin_cfg('cbt_db_ssl_ca');
+    $cfg_schema = $plugin_cfg('cbt_db_schema');
+    $cfg_timeout = $plugin_cfg('cbt_db_timeout');
+
+    $dbhost = $cli_str('db-host') !== ''
+        ? $cli_str('db-host')
+        : ($env_host !== ''
+            ? $env_host
+            : ($url_host !== ''
+                ? $url_host
+                : ($cfg_host !== ''
+                    ? $cfg_host
+                    : (!empty($cfg->dbhost) ? (string)$cfg->dbhost : '127.0.0.1'))));
+
+    if ($cli_str('db-port') !== '' && is_numeric($cli_str('db-port'))) {
+        $dbport = (int)$cli_str('db-port');
+    } else if ($env_port !== '' && is_numeric($env_port)) {
+        $dbport = (int)$env_port;
+    } else if ($url_port > 0) {
+        $dbport = $url_port;
+    } else if ($cfg_port !== '' && is_numeric($cfg_port)) {
+        $dbport = (int)$cfg_port;
+    } else if (
+        !is_cbt_remote_db_host($dbhost)
+        && !empty($cfg->dboptions['dbport'])
+        && strtolower((string)($cfg->dbtype ?? '')) === ($is_pgsql ? 'pgsql' : 'mariadb')
+    ) {
+        $dbport = (int)$cfg->dboptions['dbport'];
+    } else {
+        $dbport = $default_port;
+    }
+
+    $dbuser = $cli_str('db-user') !== ''
+        ? $cli_str('db-user')
+        : ($env_user !== ''
+            ? $env_user
+            : ($url_user !== ''
+                ? $url_user
+                : ($cfg_user !== ''
+                    ? $cfg_user
+                    : (!empty($cfg->dbuser) ? (string)$cfg->dbuser : ($is_pgsql ? 'postgres' : 'root')))));
+
+    if ($cli_has('db-pass')) {
+        $dbpass = (string)$cli_opts['db-pass'];
+    } else if ($env_pass_raw !== false) {
+        $dbpass = (string)$env_pass_raw;
+    } else if ($url_pass !== null) {
+        $dbpass = $url_pass;
+    } else if ($cfg_pass_val !== false && $cfg_pass_val !== null && $cfg_pass_val !== '') {
+        $dbpass = (string)$cfg_pass_val;
+    } else {
+        $dbpass = isset($cfg->dbpass) ? (string)$cfg->dbpass : '';
+    }
+
+    $cbt_dbname = $cli_str('db-name') !== ''
+        ? $cli_str('db-name')
+        : ($env_name !== ''
+            ? $env_name
+            : ($url_db !== ''
+                ? $url_db
+                : ($cfg_name !== '' ? $cfg_name : 'aksaventra_cbt')));
+
+    $sslmode = $cli_str('db-sslmode') !== ''
+        ? $cli_str('db-sslmode')
+        : ($env_sslmode !== ''
+            ? $env_sslmode
+            : ($url_sslmode !== '' ? $url_sslmode : $cfg_sslmode));
+
+    $ssl_ca = $cli_str('db-ssl-ca') !== ''
+        ? $cli_str('db-ssl-ca')
+        : ($env_ssl_ca !== ''
+            ? $env_ssl_ca
+            : ($url_ssl_ca !== '' ? $url_ssl_ca : $cfg_ssl_ca));
+
+    $schema = $cli_str('db-schema') !== ''
+        ? $cli_str('db-schema')
+        : ($env_schema !== ''
+            ? $env_schema
+            : ($url_schema !== '' ? $url_schema : ($cfg_schema !== '' ? $cfg_schema : 'public')));
+
+    $timeout = 15;
+    if ($cli_str('db-timeout') !== '' && is_numeric($cli_str('db-timeout'))) {
+        $timeout = max(3, (int)$cli_str('db-timeout'));
+    } else if ($env_timeout !== '' && is_numeric($env_timeout)) {
+        $timeout = max(3, (int)$env_timeout);
+    } else if ($url_timeout > 0) {
+        $timeout = max(3, $url_timeout);
+    } else if ($cfg_timeout !== '' && is_numeric($cfg_timeout)) {
+        $timeout = max(3, (int)$cfg_timeout);
+    }
+
+    $env_skip_create = strtolower(trim((string)(getenv('CBT_DB_SKIP_CREATE') ?: '')));
+    $skip_create_db = !empty($cli_opts['skip-create-db'])
+        || in_array($env_skip_create, ['1', 'true', 'yes'], true);
+
+    return [
+        'driver' => $is_pgsql ? 'postgresql' : 'mariadb',
+        'is_pgsql' => $is_pgsql,
+        'host' => $dbhost,
+        'port' => $dbport,
+        'user' => $dbuser,
+        'pass' => $dbpass,
+        'dbname' => $cbt_dbname,
+        'schema' => $schema,
+        'sslmode' => $sslmode,
+        'ssl_ca' => $ssl_ca,
+        'timeout' => $timeout,
+        'skip_create_db' => $skip_create_db,
+        'is_remote' => is_cbt_remote_db_host($dbhost),
+        'source' => $source,
+    ];
+}
+}
 
 try {
-    $cbt_driver = getenv('CBT_DB_DRIVER') ?: (!empty($CFG->dbtype) ? $CFG->dbtype : 'mariadb');
-    $is_pgsql = in_array(strtolower(trim((string)$cbt_driver)), ['pgsql', 'postgres', 'postgresql'], true);
-
-    $dbhost = getenv('CBT_DB_HOST') ?: (!empty($CFG->dbhost) ? $CFG->dbhost : '127.0.0.1');
-    $default_port = $is_pgsql ? 5432 : 3306;
-    $dbport = getenv('CBT_DB_PORT')
-        ? (int)getenv('CBT_DB_PORT')
-        : (!empty($CFG->dboptions['dbport']) ? (int)$CFG->dboptions['dbport'] : $default_port);
-    $dbuser = getenv('CBT_DB_USER') ?: (!empty($CFG->dbuser) ? $CFG->dbuser : ($is_pgsql ? 'postgres' : 'root'));
-    $dbpass = getenv('CBT_DB_PASS') !== false ? getenv('CBT_DB_PASS') : (isset($CFG->dbpass) ? $CFG->dbpass : '');
-    $cbt_dbname = getenv('CBT_DB_NAME') ?: 'aksaventra_cbt';
+    $db_target = resolve_cbt_db_target($CFG, $cli_db_options);
+    $is_pgsql = $db_target['is_pgsql'];
+    $dbhost = $db_target['host'];
+    $dbport = $db_target['port'];
+    $dbuser = $db_target['user'];
+    $dbpass = $db_target['pass'];
+    $cbt_dbname = $db_target['dbname'];
+    $db_schema = $db_target['schema'];
+    $sslmode = $db_target['sslmode'];
+    $ssl_ca = $db_target['ssl_ca'];
+    $db_timeout = $db_target['timeout'];
+    $skip_create_db = $db_target['skip_create_db'];
 
     $pdo_opts = [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_TIMEOUT => $db_timeout,
     ];
 
     if ($is_pgsql) {
-        $maint_db = !empty($CFG->dbname) ? $CFG->dbname : 'postgres';
-        $pdo_server = new PDO("pgsql:host={$dbhost};port={$dbport};dbname={$maint_db}", $dbuser, $dbpass, $pdo_opts);
-
-        $stmt_check_db = $pdo_server->prepare("SELECT 1 FROM pg_database WHERE datname = ?");
-        $stmt_check_db->execute([$cbt_dbname]);
-        if (!$stmt_check_db->fetch()) {
-            $safe_dbname = str_replace('"', '""', $cbt_dbname);
-            $pdo_server->exec("CREATE DATABASE \"{$safe_dbname}\" ENCODING 'UTF8'");
+        if (!in_array('pgsql', PDO::getAvailableDrivers(), true)) {
+            throw new RuntimeException('Ekstensi PHP pdo_pgsql belum aktif, diperlukan untuk sinkronisasi ke PostgreSQL.');
         }
 
-        $pdo = new PDO("pgsql:host={$dbhost};port={$dbport};dbname={$cbt_dbname}", $dbuser, $dbpass, $pdo_opts);
+        $build_pg_dsn = static function (string $target_db) use ($dbhost, $dbport, $db_timeout, $sslmode, $ssl_ca): string {
+            $dsn_parts = [
+                "host={$dbhost}",
+                "port={$dbport}",
+                "dbname={$target_db}",
+                "connect_timeout={$db_timeout}",
+            ];
+            if ($sslmode !== '') {
+                $norm_ssl = strtolower($sslmode);
+                if (in_array($norm_ssl, ['true', '1', 'required'], true)) {
+                    $norm_ssl = 'require';
+                } else if (in_array($norm_ssl, ['false', '0'], true)) {
+                    $norm_ssl = 'disable';
+                }
+                $dsn_parts[] = "sslmode={$norm_ssl}";
+            }
+            if ($ssl_ca !== '') {
+                $dsn_parts[] = "sslrootcert={$ssl_ca}";
+            }
+            return 'pgsql:' . implode(';', $dsn_parts);
+        };
+
+        // Try maintenance DB 'postgres' first so database creation works locally and on self-hosted remote PG.
+        // Managed/restricted remote DBs can skip or ignore CREATE DATABASE failures gracefully.
+        if (!$skip_create_db) {
+            try {
+                $pdo_server = new PDO($build_pg_dsn('postgres'), $dbuser, $dbpass, $pdo_opts);
+                $stmt_check_db = $pdo_server->prepare("SELECT 1 FROM pg_database WHERE datname = ?");
+                $stmt_check_db->execute([$cbt_dbname]);
+                if (!$stmt_check_db->fetch()) {
+                    $safe_dbname = str_replace('"', '""', $cbt_dbname);
+                    $pdo_server->exec("CREATE DATABASE \"{$safe_dbname}\" ENCODING 'UTF8'");
+                }
+            } catch (Throwable $pgCreateErr) {
+                // If remote/managed user lacks privilege on maintenance 'postgres' DB, connect directly to target DB below
+            }
+        }
+
+        $pdo = new PDO($build_pg_dsn($cbt_dbname), $dbuser, $dbpass, $pdo_opts);
+
+        if ($db_schema !== '' && strtolower($db_schema) !== 'public') {
+            $safe_schema = str_replace('"', '""', $db_schema);
+            try {
+                $pdo->exec("CREATE SCHEMA IF NOT EXISTS \"{$safe_schema}\"");
+            } catch (Throwable $schemaErr) {
+                // Proceed if schema already exists and user lacks CREATE SCHEMA privilege
+            }
+            $pdo->exec("SET search_path TO \"{$safe_schema}\", public");
+        }
 
         // Ensure PostgreSQL enums and Prisma tables exist if not yet migrated
         $pdo->exec("
@@ -168,11 +632,18 @@ try {
         ");
         $pdo->exec("
             DO \$\$ BEGIN
-                CREATE TYPE \"ViolationEventType\" AS ENUM ('TAB_BLUR', 'FULLSCREEN_EXIT', 'DEVTOOLS_OPEN', 'PROCTOR_UNLOCK', 'PROCTOR_RESET_DEVICE', 'TIME_EXTEND', 'FORCE_SUBMIT');
+                CREATE TYPE \"ViolationEventType\" AS ENUM ('TAB_BLUR', 'FULLSCREEN_EXIT', 'DEVTOOLS_OPEN', 'AI_USAGE_DETECTED', 'UNSUPPORTED_BROWSER', 'PROCTOR_UNLOCK', 'PROCTOR_RESET_DEVICE', 'TIME_EXTEND', 'FORCE_SUBMIT');
             EXCEPTION
                 WHEN duplicate_object THEN null;
             END \$\$;
         ");
+        // Ensure new violation enum values exist on already-initialized PostgreSQL databases
+        try {
+            $pdo->exec("ALTER TYPE \"ViolationEventType\" ADD VALUE IF NOT EXISTS 'AI_USAGE_DETECTED';");
+            $pdo->exec("ALTER TYPE \"ViolationEventType\" ADD VALUE IF NOT EXISTS 'UNSUPPORTED_BROWSER';");
+        } catch (Throwable $enumErr) {
+            // Ignore on older PG servers where value already exists
+        }
 
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS \"Subject\" (
@@ -301,12 +772,36 @@ try {
             CREATE INDEX IF NOT EXISTS \"ViolationLog_attemptId_createdAt_idx\" ON \"ViolationLog\" (\"attemptId\", \"createdAt\");
         ");
     } else {
-        $dsn_server = "mysql:host={$dbhost};port={$dbport};charset=utf8mb4";
-        $pdo_server = new PDO($dsn_server, $dbuser, $dbpass, $pdo_opts);
+        if (!in_array('mysql', PDO::getAvailableDrivers(), true)) {
+            throw new RuntimeException('Ekstensi PHP pdo_mysql belum aktif, diperlukan untuk sinkronisasi ke MariaDB/MySQL.');
+        }
 
-        // Ensure database aksaventra_cbt exists
-        $safe_dbname = str_replace('`', '``', $cbt_dbname);
-        $pdo_server->exec("CREATE DATABASE IF NOT EXISTS `{$safe_dbname}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+        // Configure optional TLS/SSL options for remote MariaDB / MySQL connections
+        $sslmode_norm = strtolower(trim($sslmode));
+        if ($ssl_ca !== '' && defined('PDO::MYSQL_ATTR_SSL_CA')) {
+            $pdo_opts[PDO::MYSQL_ATTR_SSL_CA] = $ssl_ca;
+        }
+        if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
+            if (in_array($sslmode_norm, ['verify-ca', 'verify_ca', 'verify-full', 'verify_identity', 'strict'], true)) {
+                $pdo_opts[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = true;
+            } else if (in_array($sslmode_norm, ['require', 'required', 'prefer', 'preferred', 'true', '1', 'on'], true)) {
+                $pdo_opts[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false;
+            }
+        }
+
+        // Try CREATE DATABASE IF NOT EXISTS when permitted; skip gracefully on restricted remote/managed DB users
+        if (!$skip_create_db) {
+            try {
+                $dsn_server = "mysql:host={$dbhost};port={$dbport};charset=utf8mb4";
+                $pdo_server = new PDO($dsn_server, $dbuser, $dbpass, $pdo_opts);
+
+                $safe_dbname = str_replace('`', '``', $cbt_dbname);
+                $pdo_server->exec("CREATE DATABASE IF NOT EXISTS `{$safe_dbname}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            } catch (Throwable $mysqlCreateErr) {
+                // Remote or managed MariaDB users frequently lack CREATE DATABASE privilege;
+                // proceed directly to the pre-provisioned target database below.
+            }
+        }
 
         $dsn_cbt = "mysql:host={$dbhost};port={$dbport};dbname={$cbt_dbname};charset=utf8mb4";
         $pdo = new PDO($dsn_cbt, $dbuser, $dbpass, $pdo_opts);
@@ -434,13 +929,23 @@ try {
             CREATE TABLE IF NOT EXISTS `ViolationLog` (
                 `id` VARCHAR(191) NOT NULL PRIMARY KEY,
                 `attemptId` VARCHAR(191) NOT NULL,
-                `eventType` ENUM('TAB_BLUR', 'FULLSCREEN_EXIT', 'DEVTOOLS_OPEN', 'PROCTOR_UNLOCK', 'PROCTOR_RESET_DEVICE', 'TIME_EXTEND', 'FORCE_SUBMIT') NOT NULL,
+                `eventType` ENUM('TAB_BLUR', 'FULLSCREEN_EXIT', 'DEVTOOLS_OPEN', 'AI_USAGE_DETECTED', 'UNSUPPORTED_BROWSER', 'PROCTOR_UNLOCK', 'PROCTOR_RESET_DEVICE', 'TIME_EXTEND', 'FORCE_SUBMIT') NOT NULL,
                 `details` JSON NULL,
                 `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
                 INDEX `ViolationLog_attemptId_createdAt_idx` (`attemptId`, `createdAt`),
                 CONSTRAINT `ViolationLog_attemptId_fkey` FOREIGN KEY (`attemptId`) REFERENCES `Attempt` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         ");
+        try {
+            $stmt_vlog_col = $pdo->query("SHOW COLUMNS FROM `ViolationLog` LIKE 'eventType'");
+            $vlog_col = $stmt_vlog_col ? $stmt_vlog_col->fetch() : false;
+            $col_type = is_array($vlog_col) ? (string)($vlog_col['Type'] ?? '') : '';
+            if ($col_type !== '' && (strpos($col_type, 'AI_USAGE_DETECTED') === false || strpos($col_type, 'UNSUPPORTED_BROWSER') === false)) {
+                $pdo->exec("ALTER TABLE `ViolationLog` MODIFY COLUMN `eventType` ENUM('TAB_BLUR', 'FULLSCREEN_EXIT', 'DEVTOOLS_OPEN', 'AI_USAGE_DETECTED', 'UNSUPPORTED_BROWSER', 'PROCTOR_UNLOCK', 'PROCTOR_RESET_DEVICE', 'TIME_EXTEND', 'FORCE_SUBMIT') NOT NULL");
+            }
+        } catch (Throwable $enumAlterErr) {
+            // Non-fatal if table alteration is restricted
+        }
     }
 
     // Cross-database SQL prepare helper (converts MySQL backticks and NOW(3) for PostgreSQL)
@@ -451,9 +956,15 @@ try {
         return $pdo->prepare($sql);
     };
 
+    // Cross-database boolean binding helper: PostgreSQL BOOLEAN requires 'true'/'false', MariaDB TINYINT(1) uses 1/0
+    $to_db_bool = function (bool $val) use ($is_pgsql) {
+        return $is_pgsql ? ($val ? 'true' : 'false') : ($val ? 1 : 0);
+    };
+
     // 0. SINKRONISASI MATA PELAJARAN (COURSE -> Subject, termasuk course tersembunyi untuk sinkronisasi dua arah)
     $courses = $DB->get_records_select('course', 'id > 1', null, 'fullname ASC', 'id, fullname, shortname, summary, visible');
     $course_count = 0;
+    $course_subject_name_map = []; // moodle course id => resolved unique Subject.name
     $stmt_sub_select = $prepare_sql("SELECT `id` FROM `Subject` WHERE `moodleCourseId` = ? OR `name` = ? LIMIT 1");
     $stmt_sub_name_check = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? AND `id` <> ? LIMIT 1");
     $stmt_sub_update = $prepare_sql("UPDATE `Subject` SET `moodleCourseId` = ?, `name` = ?, `shortName` = ?, `description` = ?, `isVisible` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
@@ -467,7 +978,7 @@ try {
         }
         $cshort = mb_substr(trim((string)($course->shortname ?? '')), 0, 190) ?: null;
         $cdesc = mb_substr(trim(strip_tags((string)($course->summary ?? ''))), 0, 190) ?: null;
-        $cvis = ((int)($course->visible ?? 1) === 1) ? 1 : 0;
+        $cvis = $to_db_bool((int)($course->visible ?? 1) === 1);
 
         $stmt_sub_select->execute([$cid, $cname]);
         $srow = $stmt_sub_select->fetch();
@@ -481,6 +992,7 @@ try {
         } else {
             $stmt_sub_insert->execute([generate_uuid_v4(), $cid, $cname, $cshort, $cdesc, $cvis]);
         }
+        $course_subject_name_map[$cid] = $cname;
         $course_count++;
     }
 
@@ -669,7 +1181,7 @@ try {
         }
 
         $roomCode = ($role === 'STUDENT') ? 'LAB-01' : null;
-        $isActive = ($u->suspended == 0) ? 1 : 0;
+        $isActive = $to_db_bool($u->suspended == 0);
         $pwd = !empty($u->password) ? $u->password : password_hash('Aksaventra@2026', $hash_algo);
 
         $stmt_user_select->execute([$uid, $uname]);
@@ -689,9 +1201,11 @@ try {
         $user_count++;
     }
 
-    // 2.5. SINKRONISASI BANK SOAL MOODLE 5 (mdl_question + mdl_question_versions -> Question)
+    // 2.5. SINKRONISASI BANK SOAL MOODLE (mdl_question + mdl_question_versions -> Question)
     $dbman = $DB->get_manager();
     $question_count = 0;
+    $questions_by_moodle_id = [];
+    $answer_keys_by_moodle_id = [];
     $questions_list = [];
     $answer_keys_map = [];
 
@@ -746,15 +1260,16 @@ try {
                   FROM {question} q
                   JOIN {question_versions} qv ON qv.questionid = q.id
                   JOIN {question_bank_entries} qbe ON qbe.id = qv.questionbankentryid
-                 WHERE q.parent = 0
-                   AND qv.status = 'ready'
-                   AND qv.version = (
-                       SELECT MAX(v2.version)
-                         FROM {question_versions} v2
-                        WHERE v2.questionbankentryid = qbe.id
-                   )
-                 ORDER BY q.id DESC
-            ", [], 0, 500);
+                  WHERE q.parent = 0
+                    AND q.qtype NOT IN ('random', 'description')
+                    AND qv.status = 'ready'
+                    AND qv.version = (
+                        SELECT MAX(v2.version)
+                          FROM {question_versions} v2
+                         WHERE v2.questionbankentryid = qbe.id
+                    )
+                  ORDER BY q.id DESC
+             ", [], 0, 3000);
         } else {
             $hasLegacyCategory = $dbman->field_exists('question', 'category');
             $hasLegacyHidden = $dbman->field_exists('question', 'hidden');
@@ -764,9 +1279,10 @@ try {
                 SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat,
                        q.defaultmark, q.generalfeedback{$catSelect}
                   FROM {question} q
-                 WHERE q.parent = 0{$hiddenWhere}
+                 WHERE q.parent = 0
+                   AND q.qtype NOT IN ('random', 'description'){$hiddenWhere}
                  ORDER BY q.id DESC
-            ", [], 0, 500);
+            ", [], 0, 3000);
         }
 
         $stmt_q_select = $prepare_sql("SELECT `id` FROM `Question` WHERE `moodleQuestionId` = ? OR `code` = ? LIMIT 1");
@@ -890,7 +1406,7 @@ try {
                 : 'Umum';
             $clean_stem = clean_moodle_question_html((string)$rq->questiontext, 'questiontext', $qid);
             $qexplanation = clean_moodle_question_html((string)($rq->generalfeedback ?? ''), 'generalfeedback', $qid) ?: null;
-            $optionsJson = json_encode($opts_for_db, JSON_UNESCAPED_UNICODE);
+            $optionsJson = json_encode($opts_for_db, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]';
 
             $stmt_q_select->execute([$qid, $qcode]);
             $qrow = $stmt_q_select->fetch();
@@ -928,42 +1444,53 @@ try {
             }
             $question_count++;
 
-            // Also prepare snapshot payload for Exam sync (cap at 100 items per exam)
-            if ($slot <= 100) {
-                $questions_list[] = [
-                    'slot' => $slot,
-                    'questionId' => $qid,
-                    'type' => $effectiveType,
-                    'points' => $points,
-                    'tolerance' => $tolerance,
-                    'stemHtml' => $clean_stem,
-                    'options' => $opts_for_exam,
+            // Store mapped question payload by Moodle question ID for accurate per-quiz slot snapshots
+            $snapshotItem = [
+                'questionId' => $qid,
+                'type' => $effectiveType,
+                'points' => $points,
+                'tolerance' => $tolerance,
+                'stemHtml' => $clean_stem,
+                'options' => $opts_for_exam,
+            ];
+            $questions_by_moodle_id[$qid] = $snapshotItem;
+
+            if ($effectiveType === 'mcma') {
+                $resolvedKey = !empty($correctKeys) ? $correctKeys : [$primaryCorrectKey];
+            } else if ($effectiveType === 'numerical') {
+                $resolvedKey = [
+                    'answer' => is_numeric($primaryAnswerText) ? (float)$primaryAnswerText : 0.0,
+                    'tolerance' => $tolerance ?? 0.0,
                 ];
-                if ($effectiveType === 'mcma') {
-                    $answer_keys_map[(string)$qid] = !empty($correctKeys) ? $correctKeys : [$primaryCorrectKey];
-                } else if ($effectiveType === 'numerical') {
-                    $answer_keys_map[(string)$qid] = [
-                        'answer' => is_numeric($primaryAnswerText) ? (float)$primaryAnswerText : 0.0,
-                        'tolerance' => $tolerance ?? 0.0,
-                    ];
-                } else {
-                    $answer_keys_map[(string)$qid] = $primaryCorrectKey;
-                }
+            } else {
+                $resolvedKey = $primaryCorrectKey;
+            }
+            $answer_keys_by_moodle_id[$qid] = $resolvedKey;
+
+            // Legacy fallback snapshot list (cap at 100 items)
+            if ($slot <= 100) {
+                $questions_list[] = array_merge(['slot' => $slot], $snapshotItem);
+                $answer_keys_map[(string)$qid] = $resolvedKey;
                 $slot++;
             }
         }
     }
 
-    // 3. SINKRONISASI SESI UJIAN (CBT)
+    // 3. SINKRONISASI SESI UJIAN (MIRROR SELURUH MOODLE QUIZ + MOD_CBT -> Exam)
     $cbt_count = 0;
+    $exam_sync_errors = [];
     if ($dbman->table_exists('cbt')) {
-        $cbts = $DB->get_records_sql("
-            SELECT c.id, c.name, c.intro, c.course, c.timelimit, c.maxstrikes, c.active_token, c.timeopen, c.timeclose,
-                   co.fullname AS coursename
-              FROM {cbt} c
-              JOIN {course} co ON co.id = c.course
-             ORDER BY c.id ASC
-        ");
+        if (!class_exists('\mod_cbt\domain\service\token_generator')) {
+            require_once(__DIR__ . '/../classes/domain/service/token_generator.php');
+        }
+        if (!class_exists('\mod_cbt\application\usecase\manage_exam_schedule')) {
+            require_once(__DIR__ . '/../classes/application/usecase/manage_exam_schedule.php');
+        }
+        $schedule_uc = new \mod_cbt\application\usecase\manage_exam_schedule();
+        $schedules = $schedule_uc->list_schedules(0, true);
+        if (method_exists($schedule_uc, 'get_last_sync_errors')) {
+            $exam_sync_errors = $schedule_uc->get_last_sync_errors();
+        }
 
         $stmt_exam_select = $prepare_sql("SELECT `id` FROM `Exam` WHERE `moodleCbtId` = ? LIMIT 1");
         $stmt_exam_update = $prepare_sql("
@@ -991,37 +1518,110 @@ try {
         $default_close = (clone $now_dt)->modify('+30 days')->format('Y-m-d H:i:s.000');
         $default_token_expiry = (clone $now_dt)->modify('+7 days')->format('Y-m-d H:i:s.000');
 
-        foreach ($cbts as $c) {
-            $cbt_id = (int)$c->id;
-            $title = trim($c->name);
-            $coursename = trim($c->coursename);
-            $duration = (int)($c->timelimit ?: 7200);
-            $maxstrikes = (int)($c->maxstrikes ?: 3);
-            $token = !empty($c->active_token) ? trim($c->active_token) : '123456';
-
-            $t_open = !empty($c->timeopen) ? (new DateTime("@{$c->timeopen}"))->format('Y-m-d H:i:s.000') : $default_open;
-            $t_close = !empty($c->timeclose) ? (new DateTime("@{$c->timeclose}"))->format('Y-m-d H:i:s.000') : $default_close;
-
-            $q_json = json_encode($questions_list);
-            $ak_json = json_encode($answer_keys_map);
-
-            $stmt_exam_select->execute([$cbt_id]);
-            $erow = $stmt_exam_select->fetch();
-
-            if ($erow) {
-                $exam_uuid = $erow['id'];
-                $stmt_exam_update->execute([$title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $t_open, $t_close, $q_json, $ak_json, $exam_uuid]);
-            } else {
-                $exam_uuid = generate_uuid_v4();
-                $stmt_exam_insert->execute([$exam_uuid, $cbt_id, $title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $q_json, $ak_json, $t_open, $t_close]);
+        foreach ($schedules as $ex) {
+            $cbt_id = (int)($ex['id'] ?? 0);
+            $title = mb_substr(trim((string)($ex['title'] ?? '')), 0, 190);
+            if ($cbt_id <= 0 || $title === '') {
+                continue;
             }
-            $cbt_count++;
+            $cid = (int)($ex['course_id'] ?? 0);
+            $coursename = mb_substr(
+                trim((string)($course_subject_name_map[$cid] ?? ($ex['course_name'] ?? 'Mata Pelajaran'))),
+                0,
+                190
+            );
+            $duration = (int)(!empty($ex['duration_seconds']) ? $ex['duration_seconds'] : 5400);
+            $maxstrikes = (int)(!empty($ex['max_strikes']) ? $ex['max_strikes'] : 3);
+            $token = mb_substr(strtoupper(trim((string)(!empty($ex['active_token']) ? $ex['active_token'] : 'CBT001'))), 0, 10);
+
+            $open_ts = (int)($ex['time_open'] ?? 0);
+            $close_ts = (int)($ex['time_close'] ?? 0);
+            $t_open = $open_ts > 0 ? (new DateTime("@{$open_ts}"))->format('Y-m-d H:i:s.000') : $default_open;
+            $t_close = $close_ts > 0 ? (new DateTime("@{$close_ts}"))->format('Y-m-d H:i:s.000') : $default_close;
+
+            // Build exam-specific questionsJson from Moodle quiz_slots when available
+            $exam_questions = [];
+            $exam_answer_keys = [];
+            $q_slot = 1;
+            $qids = isset($ex['question_ids']) && is_array($ex['question_ids']) ? $ex['question_ids'] : [];
+            foreach ($qids as $rqid) {
+                $intQid = (int)$rqid;
+                if (isset($questions_by_moodle_id[$intQid])) {
+                    $exam_questions[] = array_merge(['slot' => $q_slot++], $questions_by_moodle_id[$intQid]);
+                    if (isset($answer_keys_by_moodle_id[$intQid])) {
+                        $exam_answer_keys[(string)$intQid] = $answer_keys_by_moodle_id[$intQid];
+                    }
+                }
+            }
+
+            $q_json = json_encode($exam_questions, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]';
+            $ak_json = json_encode($exam_answer_keys, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '{}';
+
+            try {
+                $stmt_exam_select->execute([$cbt_id]);
+                $erow = $stmt_exam_select->fetch();
+
+                if ($erow) {
+                    $exam_uuid = $erow['id'];
+                    $stmt_exam_update->execute([$title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $t_open, $t_close, $q_json, $ak_json, $exam_uuid]);
+                } else {
+                    $exam_uuid = generate_uuid_v4();
+                    $stmt_exam_insert->execute([$exam_uuid, $cbt_id, $title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $q_json, $ak_json, $t_open, $t_close]);
+                }
+                $cbt_count++;
+            } catch (Throwable $examErr) {
+                // Retry with lightweight empty questionsJson if max_allowed_packet or JSON payload fails
+                try {
+                    $empty_q = '[]';
+                    $empty_ak = '{}';
+                    $stmt_exam_select->execute([$cbt_id]);
+                    $erow = $stmt_exam_select->fetch();
+                    if ($erow) {
+                        $stmt_exam_update->execute([$title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $t_open, $t_close, $empty_q, $empty_ak, $erow['id']]);
+                    } else {
+                        $stmt_exam_insert->execute([generate_uuid_v4(), $cbt_id, $title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $empty_q, $empty_ak, $t_open, $t_close]);
+                    }
+                    $cbt_count++;
+                    $exam_sync_errors[] = "Exam #{$cbt_id} ({$title}) disinkronkan tanpa inline snapshot: " . $examErr->getMessage();
+                } catch (Throwable $retryErr) {
+                    $exam_sync_errors[] = "Exam #{$cbt_id} ({$title}) gagal: " . $retryErr->getMessage();
+                }
+            }
         }
     }
 
+    if (!empty($cli_db_options['save-config']) && function_exists('set_config')) {
+        if (!empty($cli_db_options['db-url'])) {
+            set_config('cbt_db_url', trim((string)$cli_db_options['db-url']), 'mod_cbt');
+        } else {
+            set_config('cbt_db_url', '', 'mod_cbt');
+        }
+        set_config('cbt_db_driver', $db_target['driver'], 'mod_cbt');
+        set_config('cbt_db_host', $dbhost, 'mod_cbt');
+        set_config('cbt_db_port', (string)$dbport, 'mod_cbt');
+        set_config('cbt_db_name', $cbt_dbname, 'mod_cbt');
+        set_config('cbt_db_user', $dbuser, 'mod_cbt');
+        set_config('cbt_db_pass', $dbpass, 'mod_cbt');
+        set_config('cbt_db_sslmode', $sslmode, 'mod_cbt');
+        set_config('cbt_db_ssl_ca', $ssl_ca, 'mod_cbt');
+        set_config('cbt_db_schema', $db_schema, 'mod_cbt');
+        set_config('cbt_db_timeout', (string)$db_timeout, 'mod_cbt');
+    }
+
     $summary = [
-        'success' => true,
+        'success' => empty($exam_sync_errors),
         'message' => 'Sinkronisasi master data Moodle ke Aksaventra CBT berhasil.',
+        'database' => [
+            'driver' => $db_target['driver'],
+            'host' => $dbhost,
+            'port' => $dbport,
+            'name' => $cbt_dbname,
+            'schema' => $is_pgsql ? ($db_schema !== '' ? $db_schema : 'public') : null,
+            'sslmode' => $sslmode !== '' ? $sslmode : 'default',
+            'is_remote' => $db_target['is_remote'],
+            'source' => $db_target['source'],
+            'config_saved' => !empty($cli_db_options['save-config']),
+        ],
         'counts' => [
             'courses' => $course_count,
             'classes' => $class_count,
@@ -1029,6 +1629,7 @@ try {
             'questions' => $question_count,
             'exams' => $cbt_count,
         ],
+        'errors' => $exam_sync_errors,
         'timestamp' => time(),
     ];
 

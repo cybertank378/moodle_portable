@@ -43,7 +43,7 @@ class sync_master extends external_api {
         return new external_function_parameters([
             'action' => new external_value(
                 PARAM_ALPHANUMEXT,
-                'Action: pull_all, pull_courses, pull_classes, pull_students, pull_exams, pull_questions, push_course, push_question'
+                'Action: pull_all, pull_courses, pull_classes, pull_students, pull_exams, pull_questions, push_course, push_question, push_attempt_result, delete_entity, verify_user_credentials'
             ),
             'payload' => new external_value(PARAM_RAW, 'JSON payload', VALUE_DEFAULT, '{}'),
         ]);
@@ -76,6 +76,7 @@ class sync_master extends external_api {
             case 'pull_exams':
                 $uc = new manage_exam_schedule();
                 $exams = $uc->list_schedules(0, true);
+                $examSyncErrors = $uc->get_last_sync_errors();
                 $referencedIds = [];
                 foreach ($exams as $ex) {
                     if (!empty($ex['question_ids']) && is_array($ex['question_ids'])) {
@@ -90,6 +91,7 @@ class sync_master extends external_api {
                 $result = [
                     'exams' => $exams,
                     'questions' => $examQuestions,
+                    'errors' => $examSyncErrors,
                 ];
                 break;
 
@@ -122,6 +124,20 @@ class sync_master extends external_api {
                     'success' => $res['success'],
                     'message' => $res['message'],
                     'record_id' => $res['question_id'],
+                    'data_json' => json_encode($res),
+                ];
+
+            case 'push_attempt_result':
+                \mod_cbt\observer::$suppress_webhook = true;
+                try {
+                    $res = self::upsert_attempt_result($data);
+                } finally {
+                    \mod_cbt\observer::$suppress_webhook = false;
+                }
+                return [
+                    'success' => $res['success'],
+                    'message' => $res['message'],
+                    'record_id' => (int)($res['attempt_id'] ?? 0),
                     'data_json' => json_encode($res),
                 ];
 
@@ -178,6 +194,12 @@ class sync_master extends external_api {
                 $exams = [];
                 try {
                     $exams = $examuc->list_schedules(0, true);
+                    $examMirrorErrors = $examuc->get_last_sync_errors();
+                    if (!empty($examMirrorErrors)) {
+                        foreach ($examMirrorErrors as $me) {
+                            $errors[] = 'exams_mirror: ' . $me;
+                        }
+                    }
                 } catch (\Throwable $e) {
                     $errors[] = self::format_exception('exams', $e);
                 }
@@ -1081,6 +1103,260 @@ class sync_master extends external_api {
             'category_id' => $categoryid,
             'version' => $version,
             'message' => "Soal {$code} berhasil disinkronkan ke Bank Soal Moodle 5.",
+        ];
+    }
+
+    /**
+     * Idempotently upsert a student's submitted exam attempt, violation logs, and Moodle Gradebook
+     * scores pushed from Aksaventra CBT (supports offline-first recovery after Moodle downtime).
+     */
+    private static function upsert_attempt_result(array $data): array {
+        global $DB, $CFG;
+
+        $now = time();
+        $dbman = $DB->get_manager();
+
+        // 1. Resolve CBT instance by moodle_cbt_id or fallback by exam_title.
+        $cbt = null;
+        $cbtid = (int)($data['moodle_cbt_id'] ?? 0);
+        if ($cbtid > 0) {
+            $cbt = $DB->get_record('cbt', ['id' => $cbtid]);
+        }
+        if (!$cbt && !empty($data['exam_title'])) {
+            $cbt = $DB->get_record('cbt', ['name' => trim((string)$data['exam_title'])], '*', IGNORE_MULTIPLE);
+        }
+        if (!$cbt) {
+            return [
+                'success' => false,
+                'attempt_id' => 0,
+                'message' => 'Ujian CBT tidak ditemukan di Moodle.',
+            ];
+        }
+
+        // 2. Resolve Moodle user by moodle_user_id or fallback by username.
+        $user = null;
+        $userid = (int)($data['moodle_user_id'] ?? 0);
+        if ($userid > 0) {
+            $user = $DB->get_record('user', ['id' => $userid, 'deleted' => 0]);
+        }
+        if (!$user && !empty($data['username'])) {
+            $uname = strtolower(trim((string)$data['username']));
+            $user = $DB->get_record('user', ['username' => $uname, 'deleted' => 0], '*', IGNORE_MULTIPLE);
+        }
+        if (!$user) {
+            return [
+                'success' => false,
+                'attempt_id' => 0,
+                'message' => 'Peserta tidak ditemukan di Moodle.',
+            ];
+        }
+
+        // 3. Normalize attempt fields safely for both MariaDB and PostgreSQL.
+        $statusRaw = strtolower(trim((string)($data['status'] ?? 'submitted')));
+        $statusMap = [
+            'in_progress' => 'inprogress',
+            'inprogress' => 'inprogress',
+            'locked' => 'locked',
+            'submitted' => 'submitted',
+            'abandoned' => 'abandoned',
+        ];
+        $status = $statusMap[$statusRaw] ?? 'submitted';
+
+        $timestart = max(0, (int)($data['timestart'] ?? $now));
+        $timefinish = max(0, (int)($data['timefinish'] ?? ($status === 'submitted' ? $now : 0)));
+        $extraTime = max(0, (int)($data['extra_time'] ?? 0));
+        $strikeCount = max(0, (int)($data['strike_count'] ?? 0));
+        $deviceHash = substr((string)($data['device_hash'] ?? ''), 0, 128);
+        $ipAddress = substr((string)($data['ip_address'] ?? ''), 0, 45);
+        $syncVersion = max(0, (int)($data['sync_version'] ?? 0));
+
+        $questionOrderRaw = $data['question_order'] ?? [];
+        $questionOrder = is_string($questionOrderRaw)
+            ? $questionOrderRaw
+            : (json_encode($questionOrderRaw) ?: '[]');
+
+        $answersRaw = $data['answers_json'] ?? new \stdClass();
+        $answersJson = is_string($answersRaw)
+            ? $answersRaw
+            : (json_encode($answersRaw) ?: '{}');
+
+        $sumgrades = null;
+        if (isset($data['sumgrades']) && is_numeric($data['sumgrades'])) {
+            $sumgrades = max(0.0, min(99999.0, (float)$data['sumgrades']));
+        }
+
+        // 4. Idempotent upsert into {cbt_attempts}.
+        $existing = null;
+        $moodleAttemptId = (int)($data['moodle_attempt_id'] ?? 0);
+        if ($moodleAttemptId > 0) {
+            $candidate = $DB->get_record('cbt_attempts', ['id' => $moodleAttemptId]);
+            if ($candidate && (int)$candidate->cbtid === (int)$cbt->id && (int)$candidate->userid === (int)$user->id) {
+                $existing = $candidate;
+            }
+        }
+        if (!$existing) {
+            $existing = $DB->get_record_sql(
+                'SELECT * FROM {cbt_attempts} WHERE cbtid = ? AND userid = ? ORDER BY id DESC',
+                [(int)$cbt->id, (int)$user->id],
+                IGNORE_MULTIPLE
+            );
+        }
+
+        if ($existing) {
+            $existing->status = $status;
+            if ($timestart > 0) {
+                $existing->timestart = $timestart;
+            }
+            if ($timefinish > 0) {
+                $existing->timefinish = $timefinish;
+            }
+            $existing->extra_time = $extraTime;
+            $existing->strike_count = max((int)$existing->strike_count, $strikeCount);
+            if ($deviceHash !== '') {
+                $existing->device_hash = $deviceHash;
+            }
+            if ($ipAddress !== '') {
+                $existing->ip_address = $ipAddress;
+            }
+            $existing->question_order = $questionOrder;
+            $existing->answers_json = $answersJson;
+            $existing->sync_version = max((int)$existing->sync_version, $syncVersion);
+            if ($sumgrades !== null) {
+                $existing->sumgrades = $sumgrades;
+            }
+            $existing->timemodified = $now;
+            $DB->update_record('cbt_attempts', $existing);
+            $attemptId = (int)$existing->id;
+        } else {
+            $record = new \stdClass();
+            $record->cbtid = (int)$cbt->id;
+            $record->userid = (int)$user->id;
+            $record->status = $status;
+            $record->timestart = $timestart > 0 ? $timestart : $now;
+            $record->timefinish = $timefinish;
+            $record->extra_time = $extraTime;
+            $record->strike_count = $strikeCount;
+            $record->device_hash = $deviceHash;
+            $record->ip_address = $ipAddress;
+            $record->question_order = $questionOrder;
+            $record->answers_json = $answersJson;
+            $record->sync_version = $syncVersion;
+            $record->sumgrades = $sumgrades;
+            $record->timecreated = $timestart > 0 ? $timestart : $now;
+            $record->timemodified = $now;
+            $attemptId = (int)$DB->insert_record('cbt_attempts', $record);
+        }
+
+        // 5. Idempotently replay violation logs into {cbt_violation_logs}.
+        $violationsInserted = 0;
+        if (!empty($data['violation_logs']) && is_array($data['violation_logs']) && $dbman->table_exists('cbt_violation_logs')) {
+            foreach ($data['violation_logs'] as $vlog) {
+                if (!is_array($vlog)) {
+                    continue;
+                }
+                $eventType = substr(strtoupper(trim((string)($vlog['event_type'] ?? 'UNKNOWN'))), 0, 50);
+                if ($eventType === '') {
+                    continue;
+                }
+                $vTime = max(0, (int)($vlog['timecreated'] ?? $now));
+                $vDetailsRaw = $vlog['details'] ?? new \stdClass();
+                $vDetails = is_string($vDetailsRaw)
+                    ? $vDetailsRaw
+                    : (json_encode($vDetailsRaw) ?: '{}');
+
+                $alreadyLogged = $DB->record_exists('cbt_violation_logs', [
+                    'attemptid' => $attemptId,
+                    'event_type' => $eventType,
+                    'timecreated' => $vTime,
+                ]);
+                if (!$alreadyLogged) {
+                    $vrec = new \stdClass();
+                    $vrec->attemptid = $attemptId;
+                    $vrec->event_type = $eventType;
+                    $vrec->details = $vDetails;
+                    $vrec->timecreated = $vTime;
+                    $DB->insert_record('cbt_violation_logs', $vrec);
+                    $violationsInserted++;
+                }
+            }
+        }
+
+        // 6. Push score to central Moodle Gradebook (mod_cbt + linked native mod_quiz if mirrored).
+        $gradeSynced = false;
+        $quizGradeSynced = false;
+        $gradeWarning = '';
+
+        if ($status === 'submitted' && $sumgrades !== null) {
+            try {
+                require_once($CFG->dirroot . '/mod/cbt/lib.php');
+                if (function_exists('cbt_update_grades')) {
+                    cbt_update_grades($cbt, (int)$user->id);
+                    $gradeSynced = true;
+                }
+            } catch (\Throwable $e) {
+                $gradeWarning = 'cbt_gradebook: ' . $e->getMessage();
+            }
+
+            // Mirror grade into native Moodle Quiz gradebook when this CBT mirrors an mdl_quiz.
+            $linkedQuizId = !empty($cbt->quizid) ? (int)$cbt->quizid : 0;
+            if ($linkedQuizId > 0 && $dbman->table_exists('quiz') && $dbman->table_exists('quiz_grades')) {
+                try {
+                    $quiz = $DB->get_record('quiz', ['id' => $linkedQuizId]);
+                    if ($quiz) {
+                        $cbtMax = (isset($cbt->grade) && (float)$cbt->grade > 0) ? (float)$cbt->grade : 100.0;
+                        $quizMax = (isset($quiz->grade) && (float)$quiz->grade > 0) ? (float)$quiz->grade : $cbtMax;
+                        $scaledGrade = round(($sumgrades / $cbtMax) * $quizMax, 5);
+                        $scaledGrade = max(0.0, min($quizMax, $scaledGrade));
+
+                        $existingQg = $DB->get_record('quiz_grades', [
+                            'quiz' => (int)$quiz->id,
+                            'userid' => (int)$user->id,
+                        ]);
+                        if ($existingQg) {
+                            $existingQg->grade = $scaledGrade;
+                            $existingQg->timemodified = $timefinish > 0 ? $timefinish : $now;
+                            $DB->update_record('quiz_grades', $existingQg);
+                        } else {
+                            $qg = new \stdClass();
+                            $qg->quiz = (int)$quiz->id;
+                            $qg->userid = (int)$user->id;
+                            $qg->grade = $scaledGrade;
+                            $qg->timemodified = $timefinish > 0 ? $timefinish : $now;
+                            $DB->insert_record('quiz_grades', $qg);
+                        }
+
+                        require_once($CFG->libdir . '/gradelib.php');
+                        $gradeObj = new \stdClass();
+                        $gradeObj->userid = (int)$user->id;
+                        $gradeObj->rawgrade = $scaledGrade;
+                        $gradeObj->datesubmitted = $timefinish > 0 ? $timefinish : $now;
+                        grade_update(
+                            'mod/quiz',
+                            (int)$quiz->course,
+                            'mod',
+                            'quiz',
+                            (int)$quiz->id,
+                            0,
+                            [(int)$user->id => $gradeObj]
+                        );
+                        $quizGradeSynced = true;
+                    }
+                } catch (\Throwable $e) {
+                    $gradeWarning .= ($gradeWarning !== '' ? '; ' : '') . 'quiz_gradebook: ' . $e->getMessage();
+                }
+            }
+        }
+
+        return [
+            'success' => true,
+            'attempt_id' => $attemptId,
+            'cbt_id' => (int)$cbt->id,
+            'user_id' => (int)$user->id,
+            'grade_synced' => $gradeSynced,
+            'quiz_grade_synced' => $quizGradeSynced,
+            'violations_synced' => $violationsInserted,
+            'warning' => $gradeWarning,
+            'message' => "Hasil ujian peserta {$user->username} berhasil disinkronkan ke Moodle.",
         ];
     }
 
