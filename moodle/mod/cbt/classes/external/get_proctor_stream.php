@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\get_proctor_monitor;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service for real-time proctor monitoring and cheating detection stream.
  *

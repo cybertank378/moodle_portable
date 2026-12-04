@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\import_export_service;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to handle batch import/export for students, questions, and grades.
  *

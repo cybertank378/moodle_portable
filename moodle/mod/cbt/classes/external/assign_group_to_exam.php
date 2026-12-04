@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\assign_exam_by_group;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to assign student groups/classes to an exam with auto desk numbers.
  *

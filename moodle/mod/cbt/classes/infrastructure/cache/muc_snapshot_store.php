@@ -99,7 +99,7 @@ class muc_snapshot_store {
         $questions_snapshot = [];
         $answer_keys = [];
 
-        // 1. Attempt to fetch latest 'ready' questions from Moodle 5.x versioned question bank
+        // 1. Prioritize exact Moodle Quiz slots when this CBT is mirrored from a standard mdl_quiz
         $q_records = [];
         try {
             $dbman = $DB->get_manager();
@@ -107,29 +107,67 @@ class muc_snapshot_store {
                 && $dbman->table_exists('question_bank_entries');
             $allowedTypes = "('multichoice', 'truefalse', 'shortanswer', 'numerical', 'match', 'essay', 'gapselect', 'ddwtos', 'ordering', 'calculated')";
 
-            if ($hasVersioning) {
-                $sql = "SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat,
-                               q.defaultmark, q.generalfeedback, qbe.idnumber AS code
-                          FROM {question} q
-                          JOIN {question_versions} qv ON qv.questionid = q.id
-                          JOIN {question_bank_entries} qbe ON qbe.id = qv.questionbankentryid
-                         WHERE q.parent = 0
-                           AND q.qtype IN {$allowedTypes}
-                           AND qv.status = 'ready'
-                           AND qv.version = (
-                               SELECT MAX(v2.version)
-                                 FROM {question_versions} v2
-                                WHERE v2.questionbankentryid = qbe.id
-                           )
-                      ORDER BY q.id DESC";
-            } else {
-                $sql = "SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat, q.defaultmark
-                          FROM {question} q
-                         WHERE q.qtype IN {$allowedTypes}
-                           AND q.parent = 0
-                      ORDER BY q.id DESC";
+            $linkedQuizId = !empty($cbt->quizid) ? (int)$cbt->quizid : 0;
+            if ($linkedQuizId <= 0 && !empty($cbt->course) && !empty($cbt->name) && $dbman->table_exists('quiz')) {
+                $matchedQuiz = $DB->get_record(
+                    'quiz',
+                    ['course' => (int)$cbt->course, 'name' => (string)$cbt->name],
+                    'id',
+                    IGNORE_MULTIPLE
+                );
+                if ($matchedQuiz) {
+                    $linkedQuizId = (int)$matchedQuiz->id;
+                }
             }
-            $q_records = $DB->get_records_sql($sql, [], 0, 50);
+
+            if ($linkedQuizId > 0 && $dbman->table_exists('quiz_slots')) {
+                $scheduleUc = new \mod_cbt\application\usecase\manage_exam_schedule();
+                $slotMap = $scheduleUc->get_quiz_question_ids_map([$linkedQuizId]);
+                $orderedQids = $slotMap[$linkedQuizId] ?? [];
+                if (!empty($orderedQids)) {
+                    list($insql, $inparams) = $DB->get_in_or_equal($orderedQids, SQL_PARAMS_NAMED, 'mqid');
+                    $fetched = $DB->get_records_sql(
+                        "SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat, q.defaultmark
+                           FROM {question} q
+                          WHERE q.id {$insql}
+                            AND q.parent = 0
+                            AND q.qtype IN {$allowedTypes}",
+                        $inparams
+                    );
+                    foreach ($orderedQids as $oqid) {
+                        if (isset($fetched[$oqid])) {
+                            $q_records[$oqid] = $fetched[$oqid];
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback to latest 'ready' questions from Moodle question bank
+            if (empty($q_records)) {
+                if ($hasVersioning) {
+                    $sql = "SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat,
+                                   q.defaultmark, q.generalfeedback, qbe.idnumber AS code
+                              FROM {question} q
+                              JOIN {question_versions} qv ON qv.questionid = q.id
+                              JOIN {question_bank_entries} qbe ON qbe.id = qv.questionbankentryid
+                             WHERE q.parent = 0
+                               AND q.qtype IN {$allowedTypes}
+                               AND qv.status = 'ready'
+                               AND qv.version = (
+                                   SELECT MAX(v2.version)
+                                     FROM {question_versions} v2
+                                    WHERE v2.questionbankentryid = qbe.id
+                               )
+                          ORDER BY q.id DESC";
+                } else {
+                    $sql = "SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat, q.defaultmark
+                              FROM {question} q
+                             WHERE q.qtype IN {$allowedTypes}
+                               AND q.parent = 0
+                          ORDER BY q.id DESC";
+                }
+                $q_records = $DB->get_records_sql($sql, [], 0, 50);
+            }
         } catch (\Throwable $e) {
             $q_records = [];
         }

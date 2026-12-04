@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\authenticate_attempt;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to authenticate and return stripped exam manifest.
  *

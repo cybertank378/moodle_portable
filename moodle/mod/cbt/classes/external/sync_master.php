@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\manage_exam_schedule;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * Unified bidirectional master data sync Web Service for Aksaventra CBT.
  *
@@ -73,7 +75,22 @@ class sync_master extends external_api {
 
             case 'pull_exams':
                 $uc = new manage_exam_schedule();
-                $result = ['exams' => $uc->list_schedules()];
+                $exams = $uc->list_schedules(0, true);
+                $referencedIds = [];
+                foreach ($exams as $ex) {
+                    if (!empty($ex['question_ids']) && is_array($ex['question_ids'])) {
+                        foreach ($ex['question_ids'] as $rqid) {
+                            $referencedIds[(int)$rqid] = (int)$rqid;
+                        }
+                    }
+                }
+                $examQuestions = !empty($referencedIds)
+                    ? self::fetch_questions(array_values($referencedIds))
+                    : [];
+                $result = [
+                    'exams' => $exams,
+                    'questions' => $examQuestions,
+                ];
                 break;
 
             case 'pull_questions':
@@ -160,7 +177,7 @@ class sync_master extends external_api {
 
                 $exams = [];
                 try {
-                    $exams = $examuc->list_schedules();
+                    $exams = $examuc->list_schedules(0, true);
                 } catch (\Throwable $e) {
                     $errors[] = self::format_exception('exams', $e);
                 }
@@ -168,6 +185,29 @@ class sync_master extends external_api {
                 $questions = [];
                 try {
                     $questions = self::fetch_questions();
+                    $existingQids = [];
+                    foreach ($questions as $qitem) {
+                        if (!empty($qitem['id'])) {
+                            $existingQids[(int)$qitem['id']] = true;
+                        }
+                    }
+                    $missingQuizQids = [];
+                    foreach ($exams as $ex) {
+                        if (!empty($ex['question_ids']) && is_array($ex['question_ids'])) {
+                            foreach ($ex['question_ids'] as $rqid) {
+                                $intQid = (int)$rqid;
+                                if ($intQid > 0 && !isset($existingQids[$intQid])) {
+                                    $missingQuizQids[$intQid] = $intQid;
+                                }
+                            }
+                        }
+                    }
+                    if (!empty($missingQuizQids)) {
+                        $extraQuestions = self::fetch_questions(array_values($missingQuizQids));
+                        foreach ($extraQuestions as $eq) {
+                            $questions[] = $eq;
+                        }
+                    }
                 } catch (\Throwable $e) {
                     $errors[] = self::format_exception('questions', $e);
                 }
@@ -212,28 +252,40 @@ class sync_master extends external_api {
             'id > 1',
             null,
             'fullname ASC',
-            'id, fullname, shortname, summary, visible'
+            'id, category, fullname, shortname, summary, visible'
         );
+
+        $categories = [];
+        try {
+            $categories = $DB->get_records_menu('course_categories', null, '', 'id, name');
+        } catch (\Throwable $e) {
+            $categories = [];
+        }
 
         $courses = [];
         foreach ($records as $c) {
+            $catid = (int)($c->category ?? 0);
             $courses[] = [
                 'id' => (int)$c->id,
                 'name' => $c->fullname,
                 'short_name' => $c->shortname,
                 'description' => strip_tags((string)($c->summary ?? '')),
                 'is_visible' => ((int)($c->visible ?? 1) === 1),
+                'category_id' => $catid,
+                'category_name' => (string)($categories[$catid] ?? ''),
             ];
         }
         return $courses;
     }
 
     /**
-     * Fetch Moodle question bank entries (Moodle 5.x versioned schema with graceful fallback).
-     * Only retrieves the latest version with status = 'ready' so historical/draft/hidden revisions
-     * are never duplicated in Aksaventra CBT.
+     * Fetch Moodle question bank entries (Moodle 5.x versioned schema with Moodle 3.9/4.x fallback).
+     * Supports optional $onlyIds filter (used by pull_exams) and includes category-level contexts.
+     *
+     * @param int[]|null $onlyIds Optional specific Moodle question IDs to fetch
+     * @return array
      */
-    private static function fetch_questions(): array {
+    private static function fetch_questions(?array $onlyIds = null): array {
         global $DB;
 
         $dbman = $DB->get_manager();
@@ -247,6 +299,29 @@ class sync_master extends external_api {
         $hasNumericalTable = $dbman->table_exists('question_numerical');
         $hasMcOptionsTable = $dbman->table_exists('qtype_multichoice_options');
 
+        $filterIds = [];
+        if (is_array($onlyIds)) {
+            foreach ($onlyIds as $oid) {
+                $intId = (int)$oid;
+                if ($intId > 0) {
+                    $filterIds[$intId] = $intId;
+                }
+            }
+            if (empty($filterIds)) {
+                return [];
+            }
+        }
+
+        $sqlParams = [];
+        $idFilterSql = '';
+        if (!empty($filterIds)) {
+            list($insql, $inparams) = $DB->get_in_or_equal(array_values($filterIds), SQL_PARAMS_NAMED, 'fqid');
+            $idFilterSql = " AND q.id {$insql}";
+            $sqlParams = $inparams;
+        }
+
+        $limit = !empty($filterIds) ? max(count($filterIds), 500) : 3000;
+
         if ($hasVersioning) {
             $sql = "SELECT q.id, q.qtype, q.name, q.questiontext, q.questiontextformat,
                            q.defaultmark, q.generalfeedback, qbe.idnumber AS code,
@@ -255,27 +330,35 @@ class sync_master extends external_api {
                       JOIN {question_versions} qv ON qv.questionid = q.id
                       JOIN {question_bank_entries} qbe ON qbe.id = qv.questionbankentryid
                      WHERE q.parent = 0
+                       AND q.qtype NOT IN ('random', 'description')
                        AND qv.status = 'ready'
                        AND qv.version = (
                            SELECT MAX(v2.version)
                              FROM {question_versions} v2
                             WHERE v2.questionbankentryid = qbe.id
                        )
+                       {$idFilterSql}
                   ORDER BY q.id DESC";
-            $records = $DB->get_records_sql($sql, [], 0, 500);
+            $records = $DB->get_records_sql($sql, $sqlParams, 0, $limit);
         } else {
-            $records = $DB->get_records_select(
-                'question',
-                'parent = 0',
-                null,
-                'id DESC',
-                'id, name, questiontext, questiontextformat, qtype, defaultmark, generalfeedback',
-                0,
-                500
-            );
+            $hasLegacyCategory = $dbman->field_exists('question', 'category');
+            $hasLegacyHidden = $dbman->field_exists('question', 'hidden');
+            $fields = 'q.id, q.name, q.questiontext, q.questiontextformat, q.qtype, q.defaultmark, q.generalfeedback';
+            if ($hasLegacyCategory) {
+                $fields .= ', q.category AS questioncategoryid';
+            }
+            $hiddenClause = $hasLegacyHidden ? ' AND q.hidden = 0' : '';
+            $sql = "SELECT {$fields}
+                      FROM {question} q
+                     WHERE q.parent = 0
+                       AND q.qtype NOT IN ('random', 'description')
+                       {$hiddenClause}
+                       {$idFilterSql}
+                  ORDER BY q.id DESC";
+            $records = $DB->get_records_sql($sql, $sqlParams, 0, $limit);
         }
 
-        // Map question category id -> [course_id, subject name] for Course/Subject attribution.
+        // Map question category id -> [course_id, subject name] for Course/Category/Module attribution.
         $catCourseMap = [];
         if ($dbman->table_exists('question_categories')) {
             try {
@@ -283,6 +366,13 @@ class sync_master extends external_api {
                 $courseNames = [];
                 foreach ($courseRows as $co) {
                     $courseNames[(int)$co->id] = trim((string)$co->fullname);
+                }
+                $categoryNames = [];
+                if ($dbman->table_exists('course_categories')) {
+                    $catMenu = $DB->get_records_menu('course_categories', null, '', 'id, name');
+                    foreach ($catMenu as $catKey => $catName) {
+                        $categoryNames[(int)$catKey] = trim((string)$catName);
+                    }
                 }
                 $cmCourseMap = [];
                 if ($dbman->table_exists('course_modules')) {
@@ -298,10 +388,18 @@ class sync_master extends external_api {
                 ");
                 foreach ($catRows as $cr) {
                     $cid = 0;
-                    if ((int)$cr->contextlevel === CONTEXT_COURSE) {
-                        $cid = (int)$cr->instanceid;
-                    } else if ((int)$cr->contextlevel === CONTEXT_MODULE && isset($cmCourseMap[(int)$cr->instanceid])) {
-                        $cid = $cmCourseMap[(int)$cr->instanceid];
+                    $ctxLevel = (int)$cr->contextlevel;
+                    $instId = (int)$cr->instanceid;
+                    if ($ctxLevel === CONTEXT_COURSE) {
+                        $cid = $instId;
+                    } else if ($ctxLevel === CONTEXT_MODULE && isset($cmCourseMap[$instId])) {
+                        $cid = $cmCourseMap[$instId];
+                    } else if ($ctxLevel === CONTEXT_COURSECAT && !empty($categoryNames[$instId])) {
+                        $catCourseMap[(int)$cr->id] = [
+                            'course_id' => 0,
+                            'subject' => $categoryNames[$instId],
+                        ];
+                        continue;
                     }
                     if ($cid > 0 && !empty($courseNames[$cid])) {
                         $catCourseMap[(int)$cr->id] = [
@@ -432,7 +530,7 @@ class sync_master extends external_api {
             return '';
         }
 
-        if (str_contains($html, '@@PLUGINFILE@@/') && $itemid > 0 && function_exists('get_file_storage')) {
+        if (strpos($html, '@@PLUGINFILE@@/') !== false && $itemid > 0 && function_exists('get_file_storage')) {
             try {
                 $fs = get_file_storage();
                 $file_records = $DB->get_records_select(
@@ -639,7 +737,7 @@ class sync_master extends external_api {
             }
         }
 
-        // 3. Fallback for Moodle 4.x or course context lookup.
+        // 3. Fallback for Moodle 3.9 / 4.x course context lookup.
         if ($course) {
             try {
                 $coursecontext = \context_course::instance($course->id);
@@ -653,6 +751,12 @@ class sync_master extends external_api {
                 );
                 if ($existingcat) {
                     return (int)$existingcat->id;
+                }
+                if (!class_exists('\core_question\local\bank\question_bank_helper') && function_exists('question_get_default_category')) {
+                    $legacycat = question_get_default_category($coursecontext->id, true);
+                    if ($legacycat && !empty($legacycat->id)) {
+                        return (int)$legacycat->id;
+                    }
                 }
             } catch (\Throwable $e) {
                 // Continue to generic fallback.
@@ -812,8 +916,19 @@ class sync_master extends external_api {
                 }
             }
         } else {
+            $hasLegacyCategory = $dbman->field_exists('question', 'category');
+            $hasLegacyVersion = $dbman->field_exists('question', 'version');
+            $hasLegacyHidden = $dbman->field_exists('question', 'hidden');
+
+            if ($hasLegacyCategory || $hasVersioning) {
+                $categoryid = self::resolve_default_question_category($data);
+            }
+
             $q = new \stdClass();
             $q->parent = 0;
+            if ($hasLegacyCategory) {
+                $q->category = $categoryid;
+            }
             $q->name = $code;
             $q->questiontext = $stem;
             $q->questiontextformat = FORMAT_HTML;
@@ -824,15 +939,23 @@ class sync_master extends external_api {
             $q->qtype = $moodleQtype;
             $q->length = 1;
             $q->stamp = make_unique_id_code();
+            if ($hasLegacyVersion) {
+                $q->version = make_unique_id_code();
+            }
+            if ($hasLegacyHidden) {
+                $q->hidden = 0;
+            }
             $q->timecreated = $now;
             $q->timemodified = $now;
             $q->createdby = $ownerid;
             $q->modifiedby = $ownerid;
             $qid = (int)$DB->insert_record('question', $q);
 
-            // Register question natively in Moodle 5 question_bank_entries & question_versions.
+            // Register question natively in Moodle 4.x/5.x question_bank_entries & question_versions.
             if ($hasVersioning) {
-                $categoryid = self::resolve_default_question_category($data);
+                if ($categoryid <= 0) {
+                    $categoryid = self::resolve_default_question_category($data);
+                }
                 $idnumber = $code !== '' ? $code : null;
                 if ($idnumber !== null && $DB->record_exists('question_bank_entries', [
                     'questioncategoryid' => $categoryid,

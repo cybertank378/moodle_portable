@@ -26,6 +26,8 @@ use mod_cbt\infrastructure\persistence\db_attempt_repository;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to report anti-cheat violation events.
  *

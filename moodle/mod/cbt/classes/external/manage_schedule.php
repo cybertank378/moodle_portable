@@ -25,6 +25,8 @@ use mod_cbt\application\usecase\manage_exam_schedule;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service to fetch and manage exam schedules from Next.js.
  *
@@ -93,6 +95,8 @@ class manage_schedule extends external_api {
                     'active_token' => new external_value(PARAM_TEXT, 'Token'),
                     'token_expiry' => new external_value(PARAM_INT, 'Expiry'),
                     'max_grade' => new external_value(PARAM_FLOAT, 'Max grade'),
+                    'moodle_quiz_id' => new external_value(PARAM_INT, 'Linked Moodle Quiz ID', VALUE_OPTIONAL, 0),
+                    'source_type' => new external_value(PARAM_ALPHA, 'Exam source type (cbt or quiz)', VALUE_OPTIONAL, 'cbt'),
                 ])
             ),
         ]);

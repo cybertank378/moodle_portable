@@ -24,6 +24,8 @@ use mod_cbt\application\usecase\execute_proctor_command;
 
 defined('MOODLE_INTERNAL') || die();
 
+require_once(dirname(__DIR__, 2) . '/compat.php');
+
 /**
  * External API service for proctor commands (unlock, time extension, device reset, force submit).
  *
