@@ -16,8 +16,9 @@
 
 /**
  * Direct High-Performance Database Synchronization Bridge for Aksaventra CBT.
- * Synchronizes Moodle classes (cohorts), students (mdl_user), and CBT exams (mdl_cbt)
- * directly into the MariaDB / MySQL or PostgreSQL aksaventra_cbt database used by Next.js.
+ * Synchronizes Moodle categories, courses, classes (cohorts), students (mdl_user),
+ * question bank (mdl_question), and CBT exams (mdl_cbt / mdl_quiz) directly into
+ * the MariaDB / MySQL or PostgreSQL aksaventra_cbt database used by Next.js.
  *
  * @package    mod_cbt
  * @copyright  2026 Aksaventra
@@ -52,9 +53,9 @@ Opsi Mode Remote (Next.js di server berbeda, TANPA koneksi database langsung):
       --http-timeout=<SEC>     Timeout HTTP webhook dalam detik (default: 60).
       --insecure               Abaikan verifikasi SSL self-signed untuk pengujian internal.
 
-Opsi Koneksi Database CBT Langsung (Single-Server / Remote DB via LAN/VPN):
+Opsi Koneksi Database CBT Langsung (Single-Server / Remote DB via LAN/VPN/Tunnel):
       --db-url=<URL>           DSN URL lengkap database CBT remote/lokal, contoh:
-                               postgresql://user:pass@10.0.0.5:5432/aksaventra_cbt?sslmode=require
+                               postgresql://user:pass@127.0.0.1:5433/aksaventra_cbt?sslmode=prefer
                                mysql://user:pass@10.0.0.5:3306/aksaventra_cbt?ssl-mode=REQUIRED
       --db-driver=<DRIVER>     Driver database: mariadb, mysql, postgresql, atau pgsql.
       --db-host=<HOST>         Host/IP database CBT remote atau lokal.
@@ -69,13 +70,6 @@ Opsi Koneksi Database CBT Langsung (Single-Server / Remote DB via LAN/VPN):
       --env-file=<PATH>        Path file .env Aksaventra CBT (opsional).
       --skip-create-db         Lewati CREATE DATABASE (berguna untuk managed/remote DB terbatas).
       --save-config            Simpan konfigurasi (portal_url/webhook_secret atau remote DB) ke mod_cbt.
-
-Contoh (2 Server Terpisah via HTTPS Webhook, direkomendasikan):
-  sudo -u www-data php cli/sync.php --remote
-  sudo -u www-data php cli/sync.php --remote --portal-url=https://cbt.sekolah.sch.id --webhook-secret=SECRET --save-config
-
-Contoh (Direct Remote DB via PostgreSQL):
-  sudo -u www-data php cli/sync.php --db-url=\"postgresql://user:pass@10.0.0.5:5432/aksaventra_cbt?sslmode=require\" --skip-create-db --save-config
 
 Environment Variables yang didukung:
   CBT_DB_URL / CBT_DATABASE_URL, CBT_DB_DRIVER, CBT_DB_HOST, CBT_DB_PORT, CBT_DB_NAME,
@@ -378,12 +372,6 @@ if (!function_exists('is_cbt_remote_db_host')) {
 
 /**
  * Resolve Aksaventra CBT database target dynamically across Local & Remote MariaDB / PostgreSQL.
- * Priority:
- *  1. Explicit CLI options (--db-url, --db-driver, --db-host, --db-port, --db-name, --db-user, --db-pass, --db-sslmode, --db-ssl-ca, --db-schema)
- *  2. Explicit environment variables (CBT_DB_URL / CBT_DATABASE_URL / CBT_DB_*)
- *  3. Saved Moodle plugin config (mod_cbt: cbt_db_url / cbt_db_host / ...)
- *  4. Active Aksaventra CBT .env (DATABASE_PROVIDER + DATABASE_URL / DATABASE_URL_PG / DATABASE_URL_MARIADB)
- *  5. Moodle $CFG database settings fallback
  */
 if (!function_exists('resolve_cbt_db_target')) {
 function resolve_cbt_db_target(object $cfg, array $cli_opts = []): array {
@@ -500,7 +488,6 @@ function resolve_cbt_db_target(object $cfg, array $cli_opts = []): array {
         }
     }
 
-    // Allow explicit CLI/env driver override even when URL is inherited
     if ($cli_driver !== '') {
         $driver = strtolower($cli_driver);
     } else if ($driver === '' && $env_driver !== '') {
@@ -671,6 +658,10 @@ function resolve_cbt_db_target(object $cfg, array $cli_opts = []): array {
 }
 }
 
+$log_progress = static function (string $msg): void {
+    fwrite(STDERR, '[' . date('H:i:s') . '] ' . $msg . "\n");
+};
+
 try {
     $db_target = resolve_cbt_db_target($CFG, $cli_db_options);
     $is_pgsql = $db_target['is_pgsql'];
@@ -684,6 +675,8 @@ try {
     $ssl_ca = $db_target['ssl_ca'];
     $db_timeout = $db_target['timeout'];
     $skip_create_db = $db_target['skip_create_db'];
+
+    $log_progress("Menghubungkan ke {$db_target['driver']} ({$dbhost}:{$dbport}/{$cbt_dbname})...");
 
     $pdo_opts = [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
@@ -718,8 +711,6 @@ try {
             return 'pgsql:' . implode(';', $dsn_parts);
         };
 
-        // Try maintenance DB 'postgres' first so database creation works locally and on self-hosted remote PG.
-        // Managed/restricted remote DBs can skip or ignore CREATE DATABASE failures gracefully.
         if (!$skip_create_db) {
             try {
                 $pdo_server = new PDO($build_pg_dsn('postgres'), $dbuser, $dbpass, $pdo_opts);
@@ -730,23 +721,26 @@ try {
                     $pdo_server->exec("CREATE DATABASE \"{$safe_dbname}\" ENCODING 'UTF8'");
                 }
             } catch (Throwable $pgCreateErr) {
-                // If remote/managed user lacks privilege on maintenance 'postgres' DB, connect directly to target DB below
+                // Proceed directly to target DB
             }
         }
 
         $pdo = new PDO($build_pg_dsn($cbt_dbname), $dbuser, $dbpass, $pdo_opts);
+
+        // Optimasi performa bulk write sesi ini tanpa mengubah config global PostgreSQL
+        $pdo->exec("SET synchronous_commit = off");
 
         if ($db_schema !== '' && strtolower($db_schema) !== 'public') {
             $safe_schema = str_replace('"', '""', $db_schema);
             try {
                 $pdo->exec("CREATE SCHEMA IF NOT EXISTS \"{$safe_schema}\"");
             } catch (Throwable $schemaErr) {
-                // Proceed if schema already exists and user lacks CREATE SCHEMA privilege
+                // Proceed if schema exists
             }
             $pdo->exec("SET search_path TO \"{$safe_schema}\", public");
         }
 
-        // Ensure PostgreSQL enums and Prisma tables exist if not yet migrated
+        // Ensure PostgreSQL enums and Prisma tables exist
         $pdo->exec("
             DO \$\$ BEGIN
                 CREATE TYPE \"UserRole\" AS ENUM ('ADMIN', 'TEACHER', 'PROCTOR', 'STUDENT');
@@ -768,12 +762,11 @@ try {
                 WHEN duplicate_object THEN null;
             END \$\$;
         ");
-        // Ensure new violation enum values exist on already-initialized PostgreSQL databases
         try {
             $pdo->exec("ALTER TYPE \"ViolationEventType\" ADD VALUE IF NOT EXISTS 'AI_USAGE_DETECTED';");
             $pdo->exec("ALTER TYPE \"ViolationEventType\" ADD VALUE IF NOT EXISTS 'UNSUPPORTED_BROWSER';");
         } catch (Throwable $enumErr) {
-            // Ignore on older PG servers where value already exists
+            // Ignore on older PG servers
         }
 
         $pdo->exec("
@@ -931,7 +924,6 @@ try {
             throw new RuntimeException('Ekstensi PHP pdo_mysql belum aktif, diperlukan untuk sinkronisasi ke MariaDB/MySQL.');
         }
 
-        // Configure optional TLS/SSL options for remote MariaDB / MySQL connections
         $sslmode_norm = strtolower(trim($sslmode));
         if ($ssl_ca !== '' && defined('PDO::MYSQL_ATTR_SSL_CA')) {
             $pdo_opts[PDO::MYSQL_ATTR_SSL_CA] = $ssl_ca;
@@ -944,7 +936,6 @@ try {
             }
         }
 
-        // Try CREATE DATABASE IF NOT EXISTS when permitted; skip gracefully on restricted remote/managed DB users
         if (!$skip_create_db) {
             try {
                 $dsn_server = "mysql:host={$dbhost};port={$dbport};charset=utf8mb4";
@@ -953,15 +944,13 @@ try {
                 $safe_dbname = str_replace('`', '``', $cbt_dbname);
                 $pdo_server->exec("CREATE DATABASE IF NOT EXISTS `{$safe_dbname}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
             } catch (Throwable $mysqlCreateErr) {
-                // Remote or managed MariaDB users frequently lack CREATE DATABASE privilege;
-                // proceed directly to the pre-provisioned target database below.
+                // Proceed directly to target DB
             }
         }
 
         $dsn_cbt = "mysql:host={$dbhost};port={$dbport};dbname={$cbt_dbname};charset=utf8mb4";
         $pdo = new PDO($dsn_cbt, $dbuser, $dbpass, $pdo_opts);
 
-        // Ensure core Prisma tables exist if not yet migrated
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS `CourseCategory` (
                 `id` VARCHAR(191) NOT NULL PRIMARY KEY,
@@ -1129,7 +1118,7 @@ try {
                 $pdo->exec("ALTER TABLE `ViolationLog` MODIFY COLUMN `eventType` ENUM('TAB_BLUR', 'FULLSCREEN_EXIT', 'DEVTOOLS_OPEN', 'AI_USAGE_DETECTED', 'UNSUPPORTED_BROWSER', 'PROCTOR_UNLOCK', 'PROCTOR_RESET_DEVICE', 'TIME_EXTEND', 'FORCE_SUBMIT') NOT NULL");
             }
         } catch (Throwable $enumAlterErr) {
-            // Non-fatal if table alteration is restricted
+            // Non-fatal
         }
     }
 
@@ -1141,7 +1130,7 @@ try {
         return $pdo->prepare($sql);
     };
 
-    // Cross-database boolean binding helper: PostgreSQL BOOLEAN requires 'true'/'false', MariaDB TINYINT(1) uses 1/0
+    // Cross-database boolean binding helper
     $to_db_bool = function (bool $val) use ($is_pgsql) {
         return $is_pgsql ? ($val ? 'true' : 'false') : ($val ? 1 : 0);
     };
@@ -1150,6 +1139,7 @@ try {
     $dbman = $DB->get_manager();
 
     // 0a. SINKRONISASI KATEGORI & SUBKATEGORI COURSE (MDL_COURSE_CATEGORIES -> CourseCategory)
+    $log_progress("Tahap 0a: Menyinkronkan CourseCategory...");
     $category_uuid_by_moodle_id = [];
     $category_count = 0;
     if ($dbman->table_exists('course_categories')) {
@@ -1165,6 +1155,7 @@ try {
         $stmt_cat_update = $prepare_sql("UPDATE `CourseCategory` SET `moodleCategoryId` = ?, `name` = ?, `idNumber` = ?, `parentId` = ?, `depth` = ?, `isVisible` = ?, `sortOrder` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
         $stmt_cat_insert = $prepare_sql("INSERT INTO `CourseCategory` (`id`, `moodleCategoryId`, `name`, `idNumber`, `parentId`, `depth`, `isVisible`, `sortOrder`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
 
+        $pdo->beginTransaction();
         foreach ($moodle_cats as $cat) {
             $cat_moodle_id = (int)$cat->id;
             $cat_name = mb_substr(trim((string)$cat->name), 0, 190);
@@ -1202,12 +1193,15 @@ try {
             $category_uuid_by_moodle_id[$cat_moodle_id] = $cat_uuid;
             $category_count++;
         }
+        $pdo->commit();
     }
+    $log_progress("  -> CourseCategory selesai: {$category_count}");
 
-    // 0b. SINKRONISASI MATA PELAJARAN (COURSE -> Subject, termasuk course tersembunyi, courseIdNumber, & categoryId)
+    // 0b. SINKRONISASI MATA PELAJARAN (COURSE -> Subject)
+    $log_progress("Tahap 0b: Menyinkronkan Subject (Courses)...");
     $courses = $DB->get_records_select('course', 'id > 1', null, 'fullname ASC', 'id, category, fullname, shortname, idnumber, summary, visible');
     $course_count = 0;
-    $course_subject_name_map = []; // moodle course id => resolved unique Subject.name
+    $course_subject_name_map = [];
     $stmt_sub_select_mid = $prepare_sql("SELECT `id` FROM `Subject` WHERE `moodleCourseId` = ? LIMIT 1");
     $stmt_sub_select_unlinked = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? AND `moodleCourseId` IS NULL LIMIT 1");
     $stmt_sub_name_check = $prepare_sql("SELECT `id` FROM `Subject` WHERE `name` = ? AND `id` <> ? LIMIT 1");
@@ -1215,6 +1209,7 @@ try {
     $stmt_sub_update = $prepare_sql("UPDATE `Subject` SET `moodleCourseId` = ?, `courseIdNumber` = ?, `name` = ?, `shortName` = ?, `description` = ?, `isVisible` = ?, `categoryId` = ?, `updatedAt` = NOW(3) WHERE `id` = ?");
     $stmt_sub_insert = $prepare_sql("INSERT INTO `Subject` (`id`, `moodleCourseId`, `courseIdNumber`, `name`, `shortName`, `description`, `isVisible`, `categoryId`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))");
 
+    $pdo->beginTransaction();
     foreach ($courses as $course) {
         $cid = (int)$course->id;
         $cname = mb_substr(trim((string)$course->fullname), 0, 190);
@@ -1230,11 +1225,9 @@ try {
             ? $category_uuid_by_moodle_id[$moodle_cat_id]
             : null;
 
-        // 1. Prioritaskan pencarian berdasarkan moodleCourseId
         $stmt_sub_select_mid->execute([$cid]);
         $srow = $stmt_sub_select_mid->fetch();
 
-        // 2. Jika belum ada, cek apakah ada Subject manual (moodleCourseId IS NULL) dengan nama sama
         if (!$srow) {
             $stmt_sub_select_unlinked->execute([$cname]);
             $srow = $stmt_sub_select_unlinked->fetch();
@@ -1253,7 +1246,6 @@ try {
             }
             $stmt_sub_update->execute([$cid, $cidnum, $cname, $cshort, $cdesc, $cvis, $cat_uuid, $srow['id']]);
         } else {
-            // Pastikan nama unik sebelum INSERT jika course lain sudah memakai nama yang sama
             $stmt_sub_name_any->execute([$cname]);
             if ($stmt_sub_name_any->fetch()) {
                 $suffix = $cshort ? " ({$cshort})" : " (#{$cid})";
@@ -1268,12 +1260,23 @@ try {
         }
         $course_subject_name_map[$cid] = $cname;
         $course_count++;
+
+        if ($course_count % 250 === 0) {
+            $pdo->commit();
+            $pdo->beginTransaction();
+            $log_progress("  -> Subject diproses: {$course_count}...");
+        }
     }
+    if ($pdo->inTransaction()) {
+        $pdo->commit();
+    }
+    $log_progress("  -> Subject selesai: {$course_count}");
 
     // 1. SINKRONISASI KELAS (COHORT)
+    $log_progress("Tahap 1: Menyinkronkan ClassGroup (Cohorts)...");
     $cohorts = $DB->get_records('cohort', null, 'name ASC', 'id, name, idnumber, description');
-    $cohort_map = []; // moodle cohort id => ['id' => ClassGroup UUID, 'name' => string]
-    $class_name_map = []; // lower(className) => ['id' => ClassGroup UUID, 'name' => string]
+    $cohort_map = [];
+    $class_name_map = [];
     $class_count = 0;
 
     $stmt_cg_select = $prepare_sql("SELECT `id` FROM `ClassGroup` WHERE `moodleId` = ? OR `name` = ? LIMIT 1");
@@ -1282,6 +1285,7 @@ try {
     $stmt_cg_insert = $prepare_sql("INSERT INTO `ClassGroup` (`id`, `moodleId`, `name`, `code`, `description`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, ?, ?, NOW(3), NOW(3))");
     $stmt_cg_insert_auto = $prepare_sql("INSERT INTO `ClassGroup` (`id`, `moodleId`, `name`, `code`, `description`, `createdAt`, `updatedAt`) VALUES (?, NULL, ?, ?, ?, NOW(3), NOW(3))");
 
+    $pdo->beginTransaction();
     foreach ($cohorts as $c) {
         $name = trim($c->name);
         $code = !empty($c->idnumber) ? trim($c->idnumber) : $name;
@@ -1305,8 +1309,11 @@ try {
         $class_name_map[mb_strtolower($name)] = $entry;
         $class_count++;
     }
+    $pdo->commit();
+    $log_progress("  -> ClassGroup selesai: {$class_count}");
 
     // 2. SINKRONISASI SISWA & PENGGUNA (MDL_USER)
+    $log_progress("Tahap 2: Menyinkronkan User (Siswa, Guru, Admin)...");
     $users = $DB->get_records_select(
         'user',
         'deleted = 0 AND id > 1',
@@ -1315,7 +1322,6 @@ try {
         'id, username, firstname, lastname, email, password, suspended'
     );
 
-    // Ambil seluruh membership cohort sekaligus
     $cohort_members_raw = $DB->get_records_sql("SELECT cm.id, cm.cohortid, cm.userid FROM {cohort_members} cm");
     $user_cohort_map = [];
     foreach ($cohort_members_raw as $cm) {
@@ -1344,11 +1350,6 @@ try {
                     'proctor' => false,
                 ];
             }
-            // Moodle standard roles -> Aksaventra CBT roles:
-            // - Teacher (editingteacher) & Course creator (coursecreator) -> TEACHER
-            // - Non-editing teacher (teacher) -> PROCTOR (Pengawas)
-            // - Manager (manager) -> ADMIN (system context) / TEACHER (course or category context)
-            // - Student (student) -> STUDENT (default)
             if (in_array($rshort, ['coursecreator', 'editingteacher'], true)
                 || in_array($rarch, ['coursecreator', 'editingteacher'], true)) {
                 $role_flags[$ruid]['teacher_role'] = true;
@@ -1398,13 +1399,14 @@ try {
 
     $hash_algo = defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_DEFAULT;
     $user_count = 0;
+
+    $pdo->beginTransaction();
     foreach ($users as $u) {
         $uid = (int)$u->id;
         $uname = trim($u->username);
         $firstname = trim((string)($u->firstname ?? ''));
         $lastname = trim((string)($u->lastname ?? ''));
 
-        // Tentukan Role terlebih dahulu agar pemetaan nama & kelas sesuai tipe akun
         $role = 'STUDENT';
         if (is_siteadmin($uid) || strtolower($uname) === 'admin') {
             $role = 'ADMIN';
@@ -1412,9 +1414,6 @@ try {
             $role = $role_map[$uid];
         }
 
-        // Pemetaan Nama & Kelas:
-        // - Untuk STUDENT: firstname -> fullName, lastname -> kelas (ClassGroup / className), fallback ke cohort jika lastname kosong/'-'
-        // - Untuk ADMIN/TEACHER/PROCTOR: gabungkan firstname + lastname sebagai fullName
         $classGroupId = null;
         $className = null;
 
@@ -1473,9 +1472,20 @@ try {
             $stmt_user_insert->execute([$user_uuid, $uid, $uname, $fullname, $pwd, $role, $className, $classGroupId, $roomCode, $isActive]);
         }
         $user_count++;
+
+        if ($user_count % 250 === 0) {
+            $pdo->commit();
+            $pdo->beginTransaction();
+            $log_progress("  -> User diproses: {$user_count}...");
+        }
     }
+    if ($pdo->inTransaction()) {
+        $pdo->commit();
+    }
+    $log_progress("  -> User selesai: {$user_count}");
 
     // 2.5. SINKRONISASI BANK SOAL MOODLE (mdl_question + mdl_question_versions -> Question)
+    $log_progress("Tahap 2.5: Menyinkronkan Question Bank...");
     $question_count = 0;
     $questions_by_moodle_id = [];
     $answer_keys_by_moodle_id = [];
@@ -1489,7 +1499,6 @@ try {
         $hasNumericalTable = $dbman->table_exists('question_numerical');
         $hasMcOptionsTable = $dbman->table_exists('qtype_multichoice_options');
 
-        // Build map of question category id -> course fullname for Subject labeling
         $cat_subject_map = [];
         if ($dbman->table_exists('question_categories')) {
             try {
@@ -1582,6 +1591,7 @@ try {
         $labels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
         $slot = 1;
 
+        $pdo->beginTransaction();
         foreach ($raw_questions as $rq) {
             $qid = (int)$rq->id;
             $points = (float)(!empty($rq->defaultmark) ? $rq->defaultmark : 1.0);
@@ -1629,7 +1639,6 @@ try {
                 $idx++;
             }
 
-            // Detect MCMA vs single choice
             $effectiveType = (string)$rq->qtype;
             if ($effectiveType === 'multichoice') {
                 $isSingle = true;
@@ -1652,7 +1661,6 @@ try {
                 }
             }
 
-            // Fetch tolerance for numerical questions from mdl_question_numerical
             $tolerance = null;
             if ($rq->qtype === 'numerical' && $hasNumericalTable) {
                 try {
@@ -1717,7 +1725,6 @@ try {
             }
             $question_count++;
 
-            // Store mapped question payload by Moodle question ID for accurate per-quiz slot snapshots
             $snapshotItem = [
                 'questionId' => $qid,
                 'type' => $effectiveType,
@@ -1740,16 +1747,26 @@ try {
             }
             $answer_keys_by_moodle_id[$qid] = $resolvedKey;
 
-            // Legacy fallback snapshot list (cap at 100 items)
             if ($slot <= 100) {
                 $questions_list[] = array_merge(['slot' => $slot], $snapshotItem);
                 $answer_keys_map[(string)$qid] = $resolvedKey;
                 $slot++;
             }
+
+            if ($question_count % 250 === 0) {
+                $pdo->commit();
+                $pdo->beginTransaction();
+                $log_progress("  -> Question diproses: {$question_count}...");
+            }
+        }
+        if ($pdo->inTransaction()) {
+            $pdo->commit();
         }
     }
+    $log_progress("  -> Question selesai: {$question_count}");
 
     // 3. SINKRONISASI SESI UJIAN (MIRROR SELURUH MOODLE QUIZ + MOD_CBT -> Exam)
+    $log_progress("Tahap 3: Menyinkronkan Exam (Quiz + mod_cbt)...");
     $cbt_count = 0;
     $exam_sync_errors = [];
     if ($dbman->table_exists('cbt') || $dbman->table_exists('quiz')) {
@@ -1764,6 +1781,9 @@ try {
         if (method_exists($schedule_uc, 'get_last_sync_errors')) {
             $exam_sync_errors = $schedule_uc->get_last_sync_errors();
         }
+
+        $total_schedules = count($schedules);
+        $log_progress("  -> Ditemukan {$total_schedules} sesi ujian untuk disinkronkan...");
 
         $stmt_exam_select = $prepare_sql("SELECT `id` FROM `Exam` WHERE `moodleCbtId` = ? LIMIT 1");
         $stmt_exam_update = $prepare_sql("
@@ -1791,6 +1811,7 @@ try {
         $default_close = (clone $now_dt)->modify('+30 days')->format('Y-m-d H:i:s.000');
         $default_token_expiry = (clone $now_dt)->modify('+7 days')->format('Y-m-d H:i:s.000');
 
+        $pdo->beginTransaction();
         foreach ($schedules as $ex) {
             $cbt_id = (int)($ex['id'] ?? 0);
             $title = mb_substr(trim((string)($ex['title'] ?? '')), 0, 190);
@@ -1812,7 +1833,6 @@ try {
             $t_open = $open_ts > 0 ? (new DateTime("@{$open_ts}"))->format('Y-m-d H:i:s.000') : $default_open;
             $t_close = $close_ts > 0 ? (new DateTime("@{$close_ts}"))->format('Y-m-d H:i:s.000') : $default_close;
 
-            // Build exam-specific questionsJson from Moodle quiz_slots when available
             $exam_questions = [];
             $exam_answer_keys = [];
             $q_slot = 1;
@@ -1830,6 +1850,8 @@ try {
             $q_json = json_encode($exam_questions, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]';
             $ak_json = json_encode($exam_answer_keys, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '{}';
 
+            // Gunakan SAVEPOINT agar 1 exam yang gagal tidak membatalkan seluruh transaksi batch di PostgreSQL
+            $pdo->exec('SAVEPOINT exam_sp');
             try {
                 $stmt_exam_select->execute([$cbt_id]);
                 $erow = $stmt_exam_select->fetch();
@@ -1841,9 +1863,10 @@ try {
                     $exam_uuid = generate_uuid_v4();
                     $stmt_exam_insert->execute([$exam_uuid, $cbt_id, $title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $q_json, $ak_json, $t_open, $t_close]);
                 }
+                $pdo->exec('RELEASE SAVEPOINT exam_sp');
                 $cbt_count++;
             } catch (Throwable $examErr) {
-                // Retry with lightweight empty questionsJson if max_allowed_packet or JSON payload fails
+                $pdo->exec('ROLLBACK TO SAVEPOINT exam_sp');
                 try {
                     $empty_q = '[]';
                     $empty_ak = '{}';
@@ -1854,14 +1877,27 @@ try {
                     } else {
                         $stmt_exam_insert->execute([generate_uuid_v4(), $cbt_id, $title, $coursename, $duration, $maxstrikes, $token, $default_token_expiry, $empty_q, $empty_ak, $t_open, $t_close]);
                     }
+                    $pdo->exec('RELEASE SAVEPOINT exam_sp');
                     $cbt_count++;
                     $exam_sync_errors[] = "Exam #{$cbt_id} ({$title}) disinkronkan tanpa inline snapshot: " . $examErr->getMessage();
                 } catch (Throwable $retryErr) {
+                    $pdo->exec('ROLLBACK TO SAVEPOINT exam_sp');
+                    $pdo->exec('RELEASE SAVEPOINT exam_sp');
                     $exam_sync_errors[] = "Exam #{$cbt_id} ({$title}) gagal: " . $retryErr->getMessage();
                 }
             }
+
+            if ($cbt_count > 0 && $cbt_count % 100 === 0) {
+                $pdo->commit();
+                $pdo->beginTransaction();
+                $log_progress("  -> Exam diproses: {$cbt_count}/{$total_schedules}...");
+            }
+        }
+        if ($pdo->inTransaction()) {
+            $pdo->commit();
         }
     }
+    $log_progress("  -> Exam selesai: {$cbt_count}");
 
     if (!empty($cli_db_options['save-config']) && function_exists('set_config')) {
         if (!empty($cli_db_options['db-url'])) {
@@ -1909,6 +1945,9 @@ try {
 
     cli_writeln(json_encode($summary, JSON_PRETTY_PRINT));
 } catch (Throwable $e) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
     $err_msg = $e->getMessage();
     fwrite(STDERR, "Error Sinkronisasi: " . $err_msg . "\n");
     if (

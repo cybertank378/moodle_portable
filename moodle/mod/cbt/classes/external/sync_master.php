@@ -532,11 +532,76 @@ class sync_master extends external_api {
         $list = [];
         $labels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
+        // Pre-fetch question_answers, qtype_multichoice_options, and question_numerical in bulk chunks
+        // to eliminate thousands of sequential N+1 queries over PgBouncer / remote DBs.
+        $allQids = [];
+        $numericalQids = [];
+        foreach ($records as $qRow) {
+            $qidInt = (int)$qRow->id;
+            if ($qidInt > 0) {
+                $allQids[] = $qidInt;
+                if ($qRow->qtype === 'numerical') {
+                    $numericalQids[] = $qidInt;
+                }
+            }
+        }
+
+        $answersByQuestionId = [];
+        if ($hasAnswersTable && !empty($allQids)) {
+            foreach (array_chunk($allQids, 500) as $qChunk) {
+                try {
+                    $ansRows = $DB->get_records_list('question_answers', 'question', $qChunk, 'id ASC');
+                    foreach ($ansRows as $ar) {
+                        $answersByQuestionId[(int)$ar->question][] = $ar;
+                    }
+                } catch (\Throwable $e) {
+                    // Fallback gracefully
+                }
+            }
+        }
+
+        $mcSingleByQuestionId = [];
+        if ($hasMcOptionsTable && !empty($allQids)) {
+            foreach (array_chunk($allQids, 500) as $qChunk) {
+                try {
+                    $mcRows = $DB->get_records_list('qtype_multichoice_options', 'questionid', $qChunk, '', 'id, questionid, single');
+                    foreach ($mcRows as $mr) {
+                        if (isset($mr->single)) {
+                            $mcSingleByQuestionId[(int)$mr->questionid] = ((int)$mr->single === 1);
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Fallback gracefully
+                }
+            }
+        }
+
+        $numToleranceByAnswer = [];
+        $numToleranceByQuestion = [];
+        if ($hasNumericalTable && !empty($numericalQids)) {
+            foreach (array_chunk($numericalQids, 500) as $numChunk) {
+                try {
+                    $numRows = $DB->get_records_list('question_numerical', 'question', $numChunk);
+                    foreach ($numRows as $nr) {
+                        if (isset($nr->tolerance) && is_numeric($nr->tolerance)) {
+                            $tolVal = (float)$nr->tolerance;
+                            if (!empty($nr->answer)) {
+                                $numToleranceByAnswer[(int)$nr->answer] = $tolVal;
+                            }
+                            if (!empty($nr->question) && !isset($numToleranceByQuestion[(int)$nr->question])) {
+                                $numToleranceByQuestion[(int)$nr->question] = $tolVal;
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Fallback gracefully
+                }
+            }
+        }
+
         foreach ($records as $q) {
             $qid = (int)$q->id;
-            $answers = $hasAnswersTable
-                ? $DB->get_records('question_answers', ['question' => $qid], 'id ASC')
-                : [];
+            $answers = $answersByQuestionId[$qid] ?? [];
 
             $options = [];
             $idx = 0;
@@ -568,41 +633,22 @@ class sync_master extends external_api {
             // Determine CBT question type (map multi-response multichoice -> mcma).
             $effectiveType = (string)$q->qtype;
             if ($effectiveType === 'multichoice') {
-                $isSingle = true;
-                if ($hasMcOptionsTable) {
-                    try {
-                        $mcopt = $DB->get_record('qtype_multichoice_options', ['questionid' => $qid]);
-                        if ($mcopt && isset($mcopt->single)) {
-                            $isSingle = ((int)$mcopt->single === 1);
-                        } else if ($positiveCount > 1) {
-                            $isSingle = false;
-                        }
-                    } catch (\Throwable $e) {
-                        $isSingle = ($positiveCount <= 1);
-                    }
-                } else if ($positiveCount > 1) {
-                    $isSingle = false;
-                }
+                $isSingle = array_key_exists($qid, $mcSingleByQuestionId)
+                    ? $mcSingleByQuestionId[$qid]
+                    : ($positiveCount <= 1);
                 if (!$isSingle) {
                     $effectiveType = 'mcma';
                 }
             }
 
-            // Retrieve tolerance metadata for numerical questions from mdl_question_numerical.
+            // Retrieve tolerance metadata for numerical questions from preloaded mdl_question_numerical map.
             $tolerance = null;
-            if ($q->qtype === 'numerical' && $hasNumericalTable) {
-                try {
-                    $numrec = null;
-                    if ($primaryAnswerId > 0) {
-                        $numrec = $DB->get_record('question_numerical', ['answer' => $primaryAnswerId]);
-                    }
-                    if (!$numrec) {
-                        $numrec = $DB->get_record('question_numerical', ['question' => $qid], '*', IGNORE_MULTIPLE);
-                    }
-                    $tolerance = ($numrec && isset($numrec->tolerance) && is_numeric($numrec->tolerance))
-                        ? (float)$numrec->tolerance
-                        : 0.0;
-                } catch (\Throwable $e) {
+            if ($q->qtype === 'numerical') {
+                if ($primaryAnswerId > 0 && isset($numToleranceByAnswer[$primaryAnswerId])) {
+                    $tolerance = $numToleranceByAnswer[$primaryAnswerId];
+                } else if (isset($numToleranceByQuestion[$qid])) {
+                    $tolerance = $numToleranceByQuestion[$qid];
+                } else {
                     $tolerance = 0.0;
                 }
             }
