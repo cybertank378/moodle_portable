@@ -260,6 +260,21 @@ function xmldb_cbt_upgrade($oldversion) {
         upgrade_mod_savepoint(true, 2026112701, 'cbt');
     }
 
+    if ($oldversion < 2026120401) {
+        $table = new xmldb_table('cbt');
+        $field = new xmldb_field('quizid', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'course');
+        if (!$dbman->field_exists($table, $field)) {
+            $dbman->add_field($table, $field);
+        }
+
+        $index = new xmldb_index('quizid', XMLDB_INDEX_NOTUNIQUE, ['quizid']);
+        if (!$dbman->index_exists($table, $index)) {
+            $dbman->add_index($table, $index);
+        }
+
+        upgrade_mod_savepoint(true, 2026120401, 'cbt');
+    }
+
     return true;
 }
 
