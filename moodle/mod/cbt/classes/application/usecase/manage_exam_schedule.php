@@ -29,6 +29,18 @@ defined('MOODLE_INTERNAL') || die();
  */
 class manage_exam_schedule {
 
+    /** @var string[] Errors captured during the most recent quiz mirror sync */
+    private $last_sync_errors = [];
+
+    /**
+     * Return any non-fatal errors encountered during the last quiz mirror sync.
+     *
+     * @return string[]
+     */
+    public function get_last_sync_errors(): array {
+        return $this->last_sync_errors;
+    }
+
     /**
      * Mirror all active standard Moodle Quiz (mdl_quiz) records across all courses
      * and categories (visible and hidden) into mdl_cbt so Aksaventra CBT can list,
@@ -39,6 +51,8 @@ class manage_exam_schedule {
      */
     public function sync_moodle_quizzes_to_cbt(int $courseid = 0): int {
         global $DB;
+
+        $this->last_sync_errors = [];
 
         $dbman = $DB->get_manager();
         if (!$dbman->table_exists('cbt') || !$dbman->table_exists('quiz')) {
@@ -100,78 +114,92 @@ class manage_exam_schedule {
         foreach ($quizzes as $quiz) {
             $qid = (int)$quiz->id;
             $cid = (int)$quiz->course;
-            $title = trim((string)$quiz->name);
+            $title = mb_substr(trim((string)$quiz->name), 0, 250);
             if ($qid <= 0 || $title === '') {
                 continue;
             }
             $activeQuizIds[$qid] = true;
 
             $courseNameKey = $cid . '::' . strtolower($title);
-            $existing = ($hasQuizIdCol && isset($byQuizId[$qid]))
-                ? $byQuizId[$qid]
-                : ($byCourseName[$courseNameKey] ?? null);
+            $existing = null;
+            if ($hasQuizIdCol && isset($byQuizId[$qid])) {
+                $existing = $byQuizId[$qid];
+            } else if (isset($byCourseName[$courseNameKey])) {
+                $candidate = $byCourseName[$courseNameKey];
+                // Only match by course+name if candidate is not already linked to a different quizid.
+                if (!$hasQuizIdCol || empty($candidate->quizid) || (int)$candidate->quizid === $qid) {
+                    $existing = $candidate;
+                }
+            }
 
             $quizLimit = (int)($quiz->timelimit ?? 0);
-            $quizGrade = (float)($quiz->grade ?? 100.0);
+            $rawGrade = (float)($quiz->grade ?? 100.0);
+            $quizGrade = min(99999.0, max(0.0, $rawGrade));
             $quizModified = (int)($quiz->timemodified ?? 0);
 
-            if ($existing) {
-                $needsUpdate = false;
-                if ($hasQuizIdCol && (int)($existing->quizid ?? 0) !== $qid) {
-                    $existing->quizid = $qid;
-                    $needsUpdate = true;
-                }
-                if ($quizModified > (int)($existing->timemodified ?? 0)) {
-                    $existing->course = $cid;
-                    $existing->name = $title;
-                    $existing->intro = (string)($quiz->intro ?? $existing->intro ?? '');
-                    $existing->introformat = (int)($quiz->introformat ?? FORMAT_HTML);
-                    $existing->timeopen = (int)($quiz->timeopen ?? 0);
-                    $existing->timeclose = (int)($quiz->timeclose ?? 0);
-                    if ($quizLimit > 0) {
-                        $existing->timelimit = $quizLimit;
+            try {
+                if ($existing) {
+                    $needsUpdate = false;
+                    if ($hasQuizIdCol && (int)($existing->quizid ?? 0) !== $qid) {
+                        $existing->quizid = $qid;
+                        $needsUpdate = true;
                     }
-                    if ($quizGrade > 0) {
-                        $existing->grade = $quizGrade;
+                    if ($quizModified > (int)($existing->timemodified ?? 0)) {
+                        $existing->course = $cid;
+                        $existing->name = $title;
+                        $existing->intro = (string)($quiz->intro ?? $existing->intro ?? '');
+                        $existing->introformat = (int)($quiz->introformat ?? FORMAT_HTML);
+                        $existing->timeopen = (int)($quiz->timeopen ?? 0);
+                        $existing->timeclose = (int)($quiz->timeclose ?? 0);
+                        if ($quizLimit > 0) {
+                            $existing->timelimit = $quizLimit;
+                        }
+                        if ($quizGrade > 0) {
+                            $existing->grade = $quizGrade;
+                        }
+                        $existing->timemodified = $quizModified;
+                        $needsUpdate = true;
                     }
-                    $existing->timemodified = $quizModified;
-                    $needsUpdate = true;
+
+                    if ($needsUpdate) {
+                        $DB->update_record('cbt', $existing);
+                    }
+                    $byQuizId[$qid] = $existing;
+                    $synced++;
+                    continue;
                 }
 
-                if ($needsUpdate) {
-                    $DB->update_record('cbt', $existing);
+                $tokenSecret = bin2hex(random_bytes(16));
+                $activeToken = \mod_cbt\domain\service\token_generator::generate_token($tokenSecret, $now, 900);
+
+                $cbt = new \stdClass();
+                $cbt->course = $cid;
+                if ($hasQuizIdCol) {
+                    $cbt->quizid = $qid;
                 }
-                $byQuizId[$qid] = $existing;
+                $cbt->name = $title;
+                $cbt->intro = (string)($quiz->intro ?? '<p>Ujian Moodle Quiz</p>');
+                $cbt->introformat = (int)($quiz->introformat ?? FORMAT_HTML);
+                $cbt->timeopen = (int)($quiz->timeopen ?? 0);
+                $cbt->timeclose = (int)($quiz->timeclose ?? 0);
+                $cbt->timelimit = $quizLimit > 0 ? $quizLimit : 5400;
+                $cbt->maxstrikes = 3;
+                $cbt->tokensecret = $tokenSecret;
+                $cbt->active_token = $activeToken;
+                $cbt->token_expiry = $now + 900;
+                $cbt->grade = $quizGrade > 0 ? $quizGrade : 100.00000;
+                $cbt->timecreated = (int)($quiz->timecreated ?: $now);
+                $cbt->timemodified = $quizModified ?: $now;
+
+                $cbt->id = (int)$DB->insert_record('cbt', $cbt);
+                $byQuizId[$qid] = $cbt;
+                $byCourseName[$courseNameKey] = $cbt;
                 $synced++;
-                continue;
+            } catch (\Throwable $quizErr) {
+                $errMsg = "Quiz #{$qid} ({$title}): " . $quizErr->getMessage();
+                $this->last_sync_errors[] = $errMsg;
+                debugging('mod_cbt quiz mirror error: ' . $errMsg, DEBUG_DEVELOPER);
             }
-
-            $tokenSecret = bin2hex(random_bytes(16));
-            $activeToken = \mod_cbt\domain\service\token_generator::generate_token($tokenSecret, $now, 900);
-
-            $cbt = new \stdClass();
-            $cbt->course = $cid;
-            if ($hasQuizIdCol) {
-                $cbt->quizid = $qid;
-            }
-            $cbt->name = $title;
-            $cbt->intro = (string)($quiz->intro ?? '<p>Ujian Moodle Quiz</p>');
-            $cbt->introformat = (int)($quiz->introformat ?? FORMAT_HTML);
-            $cbt->timeopen = (int)($quiz->timeopen ?? 0);
-            $cbt->timeclose = (int)($quiz->timeclose ?? 0);
-            $cbt->timelimit = $quizLimit > 0 ? $quizLimit : 5400;
-            $cbt->maxstrikes = 3;
-            $cbt->tokensecret = $tokenSecret;
-            $cbt->active_token = $activeToken;
-            $cbt->token_expiry = $now + 900;
-            $cbt->grade = $quizGrade > 0 ? $quizGrade : 100.00000;
-            $cbt->timecreated = (int)($quiz->timecreated ?: $now);
-            $cbt->timemodified = $quizModified ?: $now;
-
-            $cbt->id = (int)$DB->insert_record('cbt', $cbt);
-            $byQuizId[$qid] = $cbt;
-            $byCourseName[$courseNameKey] = $cbt;
-            $synced++;
         }
 
         // Remove orphaned quiz mirror records whose source mdl_quiz was deleted and have no CBT attempts.
@@ -306,6 +334,7 @@ class manage_exam_schedule {
         try {
             $this->sync_moodle_quizzes_to_cbt($courseid);
         } catch (\Throwable $e) {
+            $this->last_sync_errors[] = 'sync_moodle_quizzes_to_cbt: ' . $e->getMessage();
             debugging('mod_cbt quiz mirror sync skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
         }
 
