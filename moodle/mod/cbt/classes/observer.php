@@ -70,6 +70,16 @@ class observer {
         ]);
     }
 
+    public static function on_course_category_changed(\core\event\base $event): void {
+        $action = 'updated';
+        if (strpos((string)$event->eventname, 'created') !== false) {
+            $action = 'created';
+        } elseif (strpos((string)$event->eventname, 'deleted') !== false) {
+            $action = 'deleted';
+        }
+        self::dispatch('category', $action, (int)$event->objectid);
+    }
+
     public static function on_course_created(\core\event\course_created $event): void {
         self::dispatch('course', 'created', (int)$event->objectid);
     }

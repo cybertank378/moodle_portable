@@ -58,6 +58,18 @@ $observers = [
         'callback'  => '\mod_cbt\observer::on_cohort_member_removed',
     ],
     [
+        'eventname' => '\core\event\course_category_created',
+        'callback'  => '\mod_cbt\observer::on_course_category_changed',
+    ],
+    [
+        'eventname' => '\core\event\course_category_updated',
+        'callback'  => '\mod_cbt\observer::on_course_category_changed',
+    ],
+    [
+        'eventname' => '\core\event\course_category_deleted',
+        'callback'  => '\mod_cbt\observer::on_course_category_changed',
+    ],
+    [
         'eventname' => '\core\event\course_created',
         'callback'  => '\mod_cbt\observer::on_course_created',
     ],
