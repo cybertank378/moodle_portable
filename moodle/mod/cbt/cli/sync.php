@@ -28,6 +28,71 @@ if (!defined('CLI_SCRIPT')) {
     define('CLI_SCRIPT', true);
 }
 
+// Detect direct CLI invocation BEFORE config.php loads (guards against chdir or relative paths)
+$entry_script = isset($_SERVER['SCRIPT_FILENAME']) ? (string)$_SERVER['SCRIPT_FILENAME'] : '';
+$entry_real = $entry_script !== '' ? realpath($entry_script) : false;
+$self_real = realpath(__FILE__);
+$is_direct_cli = (
+    PHP_SAPI === 'cli'
+    && !defined('CBT_SYNC_INCLUDED')
+    && (
+        ($entry_real !== false && $self_real !== false && $entry_real === $self_real)
+        || basename($entry_script) === basename(__FILE__)
+    )
+);
+
+$sync_help_text = "Aksaventra CBT Synchronization Bridge (HTTP Webhook Remote & Direct MariaDB / PostgreSQL).
+
+Opsi Mode Remote (Next.js di server berbeda — TANPA koneksi database langsung):
+  -h, --help                   Tampilkan bantuan ini.
+      --remote                 Trigger sinkronisasi lintas server via HTTP/HTTPS Webhook ke Next.js
+      --via-webhook            (alias dari --remote). Tidak memerlukan koneksi DB maupun PHP di Next.js.
+      --portal-url=<URL>       URL server Next.js (default: ambil dari config mod_cbt/portal_url).
+      --webhook-secret=<KEY>   Secret webhook (default: ambil dari config mod_cbt/webhook_secret).
+      --http-timeout=<SEC>     Timeout HTTP webhook dalam detik (default: 60).
+      --insecure               Abaikan verifikasi SSL self-signed untuk pengujian internal.
+
+Opsi Koneksi Database CBT Langsung (Single-Server / Remote DB via LAN/VPN):
+      --db-url=<URL>           DSN URL lengkap database CBT remote/lokal, contoh:
+                               postgresql://user:pass@10.0.0.5:5432/aksaventra_cbt?sslmode=require
+                               mysql://user:pass@10.0.0.5:3306/aksaventra_cbt?ssl-mode=REQUIRED
+      --db-driver=<DRIVER>     Driver database: mariadb, mysql, postgresql, atau pgsql.
+      --db-host=<HOST>         Host/IP database CBT remote atau lokal.
+      --db-port=<PORT>         Port database (default: 3306 untuk MariaDB, 5432 untuk PostgreSQL).
+      --db-name=<NAME>         Nama database CBT target (default: aksaventra_cbt).
+      --db-user=<USER>         Username database CBT target.
+      --db-pass=<PASS>         Password database CBT target.
+      --db-sslmode=<MODE>      Mode TLS/SSL (disable, prefer, require, verify-ca, verify-full).
+      --db-ssl-ca=<PATH>       Path sertifikat CA TLS untuk koneksi remote DB terenkripsi.
+      --db-schema=<SCHEMA>     Schema PostgreSQL target (default: public).
+      --db-timeout=<SECONDS>   Batas waktu koneksi TCP dalam detik (default: 15).
+      --env-file=<PATH>        Path file .env Aksaventra CBT (opsional).
+      --skip-create-db         Lewati CREATE DATABASE (berguna untuk managed/remote DB terbatas).
+      --save-config            Simpan konfigurasi (portal_url/webhook_secret atau remote DB) ke mod_cbt.
+
+Contoh (2 Server Terpisah via HTTPS Webhook — direkomendasikan):
+  sudo -u www-data php cli/sync.php --remote
+  sudo -u www-data php cli/sync.php --remote --portal-url=https://cbt.sekolah.sch.id --webhook-secret=SECRET --save-config
+
+Contoh (Direct Remote DB via PostgreSQL):
+  sudo -u www-data php cli/sync.php --db-url=\"postgresql://user:pass@10.0.0.5:5432/aksaventra_cbt?sslmode=require\" --skip-create-db --save-config
+
+Environment Variables yang didukung:
+  CBT_DB_URL / CBT_DATABASE_URL, CBT_DB_DRIVER, CBT_DB_HOST, CBT_DB_PORT, CBT_DB_NAME,
+  CBT_DB_USER, CBT_DB_PASS, CBT_DB_SSLMODE, CBT_DB_SSL_CA, CBT_DB_SCHEMA,
+  CBT_DB_TIMEOUT, CBT_DB_SKIP_CREATE, CBT_ENV_PATH.
+";
+
+// Fast-path --help / -h before booting Moodle config.php (works even without DB)
+if ($is_direct_cli && !empty($_SERVER['argv']) && is_array($_SERVER['argv'])) {
+    foreach (array_slice($_SERVER['argv'], 1) as $raw_arg) {
+        if ($raw_arg === '--help' || $raw_arg === '-h') {
+            echo $sync_help_text;
+            exit(0);
+        }
+    }
+}
+
 // Locate config.php if not already loaded (e.g. when invoked standalone vs included from autoconfig.php)
 if (!defined('MOODLE_INTERNAL')) {
     $config_paths = [
@@ -55,17 +120,17 @@ require_once($CFG->libdir . '/clilib.php');
 
 global $DB, $CFG;
 
-$is_direct_cli = (
-    PHP_SAPI === 'cli'
-    && isset($_SERVER['SCRIPT_FILENAME'])
-    && realpath((string)$_SERVER['SCRIPT_FILENAME']) === realpath(__FILE__)
-);
-
 $cli_db_options = [];
 if ($is_direct_cli) {
     list($parsed_cli, $unrecognized) = cli_get_params(
         [
             'help' => false,
+            'remote' => false,
+            'via-webhook' => false,
+            'portal-url' => null,
+            'webhook-secret' => null,
+            'http-timeout' => null,
+            'insecure' => false,
             'db-url' => null,
             'db-driver' => null,
             'db-host' => null,
@@ -92,35 +157,101 @@ if ($is_direct_cli) {
     }
 
     if (!empty($parsed_cli['help'])) {
-        $help = "Aksaventra CBT Direct Database Synchronization Bridge (Local & Remote MariaDB / PostgreSQL).
-
-Opsi Koneksi Database CBT (Remote / Lokal):
-  -h, --help                   Tampilkan bantuan ini.
-      --db-url=<URL>           DSN URL lengkap database CBT remote/lokal, contoh:
-                               postgresql://user:pass@10.0.0.5:5432/aksaventra_cbt?sslmode=require
-                               mysql://user:pass@10.0.0.5:3306/aksaventra_cbt?ssl-mode=REQUIRED
-      --db-driver=<DRIVER>     Driver database: mariadb, mysql, postgresql, atau pgsql.
-      --db-host=<HOST>         Host/IP database CBT remote atau lokal.
-      --db-port=<PORT>         Port database (default: 3306 untuk MariaDB, 5432 untuk PostgreSQL).
-      --db-name=<NAME>         Nama database CBT target (default: aksaventra_cbt).
-      --db-user=<USER>         Username database CBT target.
-      --db-pass=<PASS>         Password database CBT target.
-      --db-sslmode=<MODE>      Mode TLS/SSL (disable, prefer, require, verify-ca, verify-full).
-      --db-ssl-ca=<PATH>       Path sertifikat CA TLS untuk koneksi remote DB terenkripsi.
-      --db-schema=<SCHEMA>     Schema PostgreSQL target (default: public).
-      --db-timeout=<SECONDS>   Batas waktu koneksi TCP dalam detik (default: 15).
-      --env-file=<PATH>        Path file .env Aksaventra CBT (opsional).
-      --skip-create-db         Lewati CREATE DATABASE (berguna untuk managed/remote DB terbatas).
-      --save-config            Simpan konfigurasi remote DB ke plugin mod_cbt agar otomatis dipakai
-                               pada eksekusi sync.php berikutnya.
-
-Environment Variables yang didukung:
-  CBT_DB_URL / CBT_DATABASE_URL, CBT_DB_DRIVER, CBT_DB_HOST, CBT_DB_PORT, CBT_DB_NAME,
-  CBT_DB_USER, CBT_DB_PASS, CBT_DB_SSLMODE, CBT_DB_SSL_CA, CBT_DB_SCHEMA,
-  CBT_DB_TIMEOUT, CBT_DB_SKIP_CREATE, CBT_ENV_PATH.
-";
-        cli_writeln($help);
+        cli_writeln($sync_help_text);
         exit(0);
+    }
+
+    // Remote HTTP Webhook mode: trigger Next.js to pull master data via REST API (mod_cbt_sync_master)
+    if (!empty($parsed_cli['remote']) || !empty($parsed_cli['via-webhook'])) {
+        $portal_url = (is_string($parsed_cli['portal-url']) && trim($parsed_cli['portal-url']) !== '')
+            ? rtrim(trim($parsed_cli['portal-url']), '/')
+            : rtrim(trim((string)(get_config('mod_cbt', 'portal_url') ?: '')), '/');
+
+        $webhook_secret = (is_string($parsed_cli['webhook-secret']) && trim($parsed_cli['webhook-secret']) !== '')
+            ? trim($parsed_cli['webhook-secret'])
+            : trim((string)(get_config('mod_cbt', 'webhook_secret') ?: 'aksaventra_sync_secret_2026'));
+
+        if ($portal_url === '') {
+            fwrite(STDERR, "Error: portal_url belum dikonfigurasi. Jalankan autoconfig.php --portal-url=https://DOMAIN_NEXTJS --remote atau berikan --portal-url=...\n");
+            exit(1);
+        }
+
+        if (!empty($parsed_cli['save-config']) && function_exists('set_config')) {
+            set_config('portal_url', $portal_url, 'mod_cbt');
+            set_config('nextjs_url', $portal_url . '/exam', 'mod_cbt');
+            set_config('webhook_secret', $webhook_secret, 'mod_cbt');
+        }
+
+        if (!function_exists('curl_init')) {
+            fwrite(STDERR, "Error: Ekstensi PHP curl belum aktif. Diperlukan untuk mode --remote webhook.\n");
+            exit(1);
+        }
+
+        $http_timeout = 60;
+        if (is_string($parsed_cli['http-timeout']) && is_numeric($parsed_cli['http-timeout'])) {
+            $http_timeout = max(5, (int)$parsed_cli['http-timeout']);
+        }
+
+        $admin_user = function_exists('get_admin') ? get_admin() : null;
+        $admin_id = ($admin_user && !empty($admin_user->id)) ? (int)$admin_user->id : 2;
+
+        $webhook_endpoint = $portal_url . '/api/sync/moodle-webhook';
+        $payload = json_encode([
+            'entity' => 'user',
+            'action' => 'updated',
+            'objectId' => $admin_id,
+            'extra' => [
+                'source' => 'moodle_cli_sync_remote',
+                'fullSync' => true,
+            ],
+            'timestamp' => time(),
+        ]);
+
+        $ch = curl_init($webhook_endpoint);
+        $curl_opts = [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => min(15, $http_timeout),
+            CURLOPT_TIMEOUT => $http_timeout,
+            CURLOPT_HTTPHEADER => [
+                'Content-Type: application/json',
+                'Accept: application/json',
+                'X-Moodle-Webhook-Secret: ' . $webhook_secret,
+            ],
+        ];
+        if (!empty($parsed_cli['insecure'])) {
+            $curl_opts[CURLOPT_SSL_VERIFYPEER] = false;
+            $curl_opts[CURLOPT_SSL_VERIFYHOST] = 0;
+        }
+        curl_setopt_array($ch, $curl_opts);
+
+        $raw_response = curl_exec($ch);
+        $curl_errno = curl_errno($ch);
+        $curl_error = curl_error($ch);
+        $http_status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($curl_errno !== 0) {
+            fwrite(STDERR, "Error Webhook Remote ({$webhook_endpoint}): [{$curl_errno}] {$curl_error}\n");
+            exit(1);
+        }
+
+        $decoded_resp = json_decode((string)$raw_response, true);
+        $ok = ($http_status >= 200 && $http_status < 300);
+
+        $result = [
+            'success' => $ok,
+            'mode' => 'remote_webhook',
+            'endpoint' => $webhook_endpoint,
+            'http_status' => $http_status,
+            'config_saved' => !empty($parsed_cli['save-config']),
+            'response' => ($decoded_resp !== null) ? $decoded_resp : trim((string)$raw_response),
+            'timestamp' => time(),
+        ];
+
+        cli_writeln(json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        exit($ok ? 0 : 1);
     }
 
     $cli_db_options = $parsed_cli;
@@ -1635,6 +1766,22 @@ try {
 
     cli_writeln(json_encode($summary, JSON_PRETTY_PRINT));
 } catch (Throwable $e) {
-    fwrite(STDERR, "Error Sinkronisasi: " . $e->getMessage() . "\n");
+    $err_msg = $e->getMessage();
+    fwrite(STDERR, "Error Sinkronisasi: " . $err_msg . "\n");
+    if (
+        (!isset($db_target) || empty($db_target['is_remote']))
+        && (
+            strpos($err_msg, 'no such database') !== false
+            || strpos($err_msg, 'Connection refused') !== false
+            || strpos($err_msg, 'Unknown database') !== false
+        )
+    ) {
+        fwrite(STDERR, "\n[PETUNJUK MULTI-SERVER]\n");
+        fwrite(STDERR, "Jika Next.js & database CBT berada di server berbeda:\n");
+        fwrite(STDERR, "  1. Sinkronisasi via HTTPS Webhook (tanpa akses DB langsung):\n");
+        fwrite(STDERR, "     php cli/sync.php --remote --portal-url=https://DOMAIN_NEXTJS --webhook-secret=SECRET --save-config\n");
+        fwrite(STDERR, "  2. Atau koneksi langsung ke remote DB (jika port DB terbuka via LAN/VPN):\n");
+        fwrite(STDERR, "     php cli/sync.php --db-url=\"postgresql://USER:PASS@IP_DB:5432/aksaventra_cbt\" --skip-create-db --save-config\n");
+    }
     exit(1);
 }

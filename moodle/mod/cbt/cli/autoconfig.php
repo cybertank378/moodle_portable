@@ -465,6 +465,9 @@ if (!empty($options['skip-db-sync']) || !empty($options['remote'])) {
 
 if ($should_run_db_sync && file_exists($sync_script)) {
     cli_writeln("[8/8] Menjalankan sinkronisasi langsung akun Admin, Siswa, Kelas, Soal & Ujian ke database Aksaventra CBT...");
+    if (!defined('CBT_SYNC_INCLUDED')) {
+        define('CBT_SYNC_INCLUDED', true);
+    }
     include($sync_script);
 } else {
     cli_writeln("[8/8] Melewati sinkronisasi database langsung (cli/sync.php) — Next.js & DB berada di server terpisah.");
