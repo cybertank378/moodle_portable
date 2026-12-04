@@ -19,7 +19,9 @@ namespace mod_cbt\application\usecase;
 defined('MOODLE_INTERNAL') || die();
 
 /**
- * Use case to manage exam schedules from frontend (Next.js) into Moodle mod_cbt.
+ * Use case to manage exam schedules from frontend (Next.js) into Moodle mod_cbt
+ * and mirror standard Moodle Quiz (mod_quiz) activities into mod_cbt so every
+ * Moodle exam is visible and synchronized bidirectionally in Aksaventra CBT.
  *
  * @package    mod_cbt
  * @copyright  2026 Aksaventra
@@ -28,17 +30,283 @@ defined('MOODLE_INTERNAL') || die();
 class manage_exam_schedule {
 
     /**
-     * List all available exam schedules with timing and course metadata.
+     * Mirror all active standard Moodle Quiz (mdl_quiz) records across all courses
+     * and categories (visible and hidden) into mdl_cbt so Aksaventra CBT can list,
+     * schedule, proctor, and execute them seamlessly.
      *
      * @param int $courseid Optional filter by course ID (0 for all)
+     * @return int Number of mirrored/updated quizzes
+     */
+    public function sync_moodle_quizzes_to_cbt(int $courseid = 0): int {
+        global $DB;
+
+        $dbman = $DB->get_manager();
+        if (!$dbman->table_exists('cbt') || !$dbman->table_exists('quiz')) {
+            return 0;
+        }
+
+        $hasQuizIdCol = $dbman->field_exists('cbt', 'quizid');
+        $hasCourseModules = $dbman->table_exists('course_modules') && $dbman->table_exists('modules');
+        $hasDeletionInProgress = $hasCourseModules && $dbman->field_exists('course_modules', 'deletioninprogress');
+
+        $params = [];
+        $whereParts = ['q.course > 1'];
+        if ($courseid > 0) {
+            $whereParts[] = 'q.course = :courseid';
+            $params['courseid'] = $courseid;
+        }
+
+        if ($hasCourseModules) {
+            if ($hasDeletionInProgress) {
+                $whereParts[] = '(cm.id IS NULL OR cm.deletioninprogress = 0)';
+            }
+            $sql = "SELECT q.id, q.course, q.name, q.intro, q.introformat,
+                           q.timeopen, q.timeclose, q.timelimit, q.grade,
+                           q.timecreated, q.timemodified
+                      FROM {quiz} q
+                 LEFT JOIN {modules} m ON m.name = 'quiz'
+                 LEFT JOIN {course_modules} cm ON cm.module = m.id AND cm.instance = q.id
+                     WHERE " . implode(' AND ', $whereParts) . "
+                  ORDER BY q.id ASC";
+        } else {
+            $sql = "SELECT q.id, q.course, q.name, q.intro, q.introformat,
+                           q.timeopen, q.timeclose, q.timelimit, q.grade,
+                           q.timecreated, q.timemodified
+                      FROM {quiz} q
+                     WHERE " . implode(' AND ', $whereParts) . "
+                  ORDER BY q.id ASC";
+        }
+
+        $quizzes = $DB->get_records_sql($sql, $params);
+
+        $existingConditions = $courseid > 0 ? ['course' => $courseid] : [];
+        $existingCbts = $DB->get_records('cbt', $existingConditions, 'id ASC');
+        $byQuizId = [];
+        $byCourseName = [];
+        foreach ($existingCbts as $cbt) {
+            if ($hasQuizIdCol && !empty($cbt->quizid)) {
+                $byQuizId[(int)$cbt->quizid] = $cbt;
+            }
+            $key = ((int)$cbt->course) . '::' . strtolower(trim((string)$cbt->name));
+            if (!isset($byCourseName[$key])) {
+                $byCourseName[$key] = $cbt;
+            }
+        }
+
+        $now = time();
+        $activeQuizIds = [];
+        $synced = 0;
+
+        foreach ($quizzes as $quiz) {
+            $qid = (int)$quiz->id;
+            $cid = (int)$quiz->course;
+            $title = trim((string)$quiz->name);
+            if ($qid <= 0 || $title === '') {
+                continue;
+            }
+            $activeQuizIds[$qid] = true;
+
+            $courseNameKey = $cid . '::' . strtolower($title);
+            $existing = ($hasQuizIdCol && isset($byQuizId[$qid]))
+                ? $byQuizId[$qid]
+                : ($byCourseName[$courseNameKey] ?? null);
+
+            $quizLimit = (int)($quiz->timelimit ?? 0);
+            $quizGrade = (float)($quiz->grade ?? 100.0);
+            $quizModified = (int)($quiz->timemodified ?? 0);
+
+            if ($existing) {
+                $needsUpdate = false;
+                if ($hasQuizIdCol && (int)($existing->quizid ?? 0) !== $qid) {
+                    $existing->quizid = $qid;
+                    $needsUpdate = true;
+                }
+                if ($quizModified > (int)($existing->timemodified ?? 0)) {
+                    $existing->course = $cid;
+                    $existing->name = $title;
+                    $existing->intro = (string)($quiz->intro ?? $existing->intro ?? '');
+                    $existing->introformat = (int)($quiz->introformat ?? FORMAT_HTML);
+                    $existing->timeopen = (int)($quiz->timeopen ?? 0);
+                    $existing->timeclose = (int)($quiz->timeclose ?? 0);
+                    if ($quizLimit > 0) {
+                        $existing->timelimit = $quizLimit;
+                    }
+                    if ($quizGrade > 0) {
+                        $existing->grade = $quizGrade;
+                    }
+                    $existing->timemodified = $quizModified;
+                    $needsUpdate = true;
+                }
+
+                if ($needsUpdate) {
+                    $DB->update_record('cbt', $existing);
+                }
+                $byQuizId[$qid] = $existing;
+                $synced++;
+                continue;
+            }
+
+            $tokenSecret = bin2hex(random_bytes(16));
+            $activeToken = \mod_cbt\domain\service\token_generator::generate_token($tokenSecret, $now, 900);
+
+            $cbt = new \stdClass();
+            $cbt->course = $cid;
+            if ($hasQuizIdCol) {
+                $cbt->quizid = $qid;
+            }
+            $cbt->name = $title;
+            $cbt->intro = (string)($quiz->intro ?? '<p>Ujian Moodle Quiz</p>');
+            $cbt->introformat = (int)($quiz->introformat ?? FORMAT_HTML);
+            $cbt->timeopen = (int)($quiz->timeopen ?? 0);
+            $cbt->timeclose = (int)($quiz->timeclose ?? 0);
+            $cbt->timelimit = $quizLimit > 0 ? $quizLimit : 5400;
+            $cbt->maxstrikes = 3;
+            $cbt->tokensecret = $tokenSecret;
+            $cbt->active_token = $activeToken;
+            $cbt->token_expiry = $now + 900;
+            $cbt->grade = $quizGrade > 0 ? $quizGrade : 100.00000;
+            $cbt->timecreated = (int)($quiz->timecreated ?: $now);
+            $cbt->timemodified = $quizModified ?: $now;
+
+            $cbt->id = (int)$DB->insert_record('cbt', $cbt);
+            $byQuizId[$qid] = $cbt;
+            $byCourseName[$courseNameKey] = $cbt;
+            $synced++;
+        }
+
+        // Remove orphaned quiz mirror records whose source mdl_quiz was deleted and have no CBT attempts.
+        if ($hasQuizIdCol) {
+            $hasAttemptsTable = $dbman->table_exists('cbt_attempts');
+            $hasRosterTable = $dbman->table_exists('cbt_roster');
+            foreach ($existingCbts as $cbt) {
+                $linkedQuizId = (int)($cbt->quizid ?? 0);
+                if ($linkedQuizId > 0 && !isset($activeQuizIds[$linkedQuizId])) {
+                    $hasAttempts = $hasAttemptsTable
+                        && $DB->record_exists('cbt_attempts', ['cbtid' => (int)$cbt->id]);
+                    if (!$hasAttempts) {
+                        if ($hasRosterTable) {
+                            $DB->delete_records('cbt_roster', ['cbtid' => (int)$cbt->id]);
+                        }
+                        $DB->delete_records('cbt', ['id' => (int)$cbt->id]);
+                    }
+                }
+            }
+        }
+
+        return $synced;
+    }
+
+    /**
+     * Batch-fetch ordered Moodle question IDs attached to standard Moodle Quizzes
+     * (compatible with Moodle 4.x/5.x question_references and Moodle 3.9 quiz_slots.questionid).
+     *
+     * @param int[] $quizids
+     * @return array<int, int[]> Map of quizid => ordered list of Moodle question IDs
+     */
+    public function get_quiz_question_ids_map(array $quizids): array {
+        global $DB;
+
+        $cleanIds = [];
+        foreach ($quizids as $id) {
+            $intId = (int)$id;
+            if ($intId > 0) {
+                $cleanIds[$intId] = $intId;
+            }
+        }
+        if (empty($cleanIds)) {
+            return [];
+        }
+
+        $dbman = $DB->get_manager();
+        if (!$dbman->table_exists('quiz_slots') || !$dbman->table_exists('question')) {
+            return [];
+        }
+
+        $map = [];
+        list($insql, $inparams) = $DB->get_in_or_equal(array_values($cleanIds), SQL_PARAMS_NAMED, 'qid');
+
+        try {
+            $hasModernRefs = $dbman->table_exists('question_references')
+                && $dbman->table_exists('question_bank_entries')
+                && $dbman->table_exists('question_versions');
+
+            if ($hasModernRefs) {
+                $sql = "SELECT qs.id AS slotid, qs.quizid, qs.slot, q.id AS questionid
+                          FROM {quiz_slots} qs
+                          JOIN {question_references} qr
+                            ON qr.itemid = qs.id
+                           AND qr.component = 'mod_quiz'
+                           AND qr.questionarea = 'slot'
+                          JOIN {question_bank_entries} qbe ON qbe.id = qr.questionbankentryid
+                          JOIN {question_versions} qv ON qv.questionbankentryid = qbe.id
+                          JOIN {question} q ON q.id = qv.questionid
+                         WHERE qs.quizid {$insql}
+                           AND q.parent = 0
+                           AND q.qtype NOT IN ('random', 'description')
+                           AND (
+                               (qr.version IS NOT NULL AND qv.version = qr.version)
+                               OR (
+                                   qr.version IS NULL
+                                   AND qv.version = (
+                                       SELECT MAX(v2.version)
+                                         FROM {question_versions} v2
+                                        WHERE v2.questionbankentryid = qbe.id
+                                          AND v2.status = 'ready'
+                                   )
+                               )
+                           )
+                      ORDER BY qs.quizid ASC, qs.slot ASC, qs.id ASC";
+                $rows = $DB->get_records_sql($sql, $inparams);
+            } else if ($dbman->field_exists('quiz_slots', 'questionid')) {
+                $sql = "SELECT qs.id AS slotid, qs.quizid, qs.slot, q.id AS questionid
+                          FROM {quiz_slots} qs
+                          JOIN {question} q ON q.id = qs.questionid
+                         WHERE qs.quizid {$insql}
+                           AND q.parent = 0
+                           AND q.qtype NOT IN ('random', 'description')
+                      ORDER BY qs.quizid ASC, qs.slot ASC, qs.id ASC";
+                $rows = $DB->get_records_sql($sql, $inparams);
+            } else {
+                $rows = [];
+            }
+
+            foreach ($rows as $row) {
+                $qzid = (int)$row->quizid;
+                $questionId = (int)$row->questionid;
+                if (!isset($map[$qzid])) {
+                    $map[$qzid] = [];
+                }
+                if (!in_array($questionId, $map[$qzid], true)) {
+                    $map[$qzid][] = $questionId;
+                }
+            }
+        } catch (\Throwable $e) {
+            debugging('mod_cbt quiz slot question lookup skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
+
+        return $map;
+    }
+
+    /**
+     * List all available exam schedules (both native mod_cbt and mirrored mod_quiz)
+     * with timing, course metadata, and optional ordered question IDs.
+     *
+     * @param int $courseid Optional filter by course ID (0 for all)
+     * @param bool $includeQuestionIds Whether to include ordered Moodle question_ids per exam
      * @return array
      */
-    public function list_schedules(int $courseid = 0): array {
+    public function list_schedules(int $courseid = 0, bool $includeQuestionIds = false): array {
         global $DB;
 
         $dbman = $DB->get_manager();
         if (!$dbman->table_exists('cbt')) {
             return [];
+        }
+
+        try {
+            $this->sync_moodle_quizzes_to_cbt($courseid);
+        } catch (\Throwable $e) {
+            debugging('mod_cbt quiz mirror sync skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
         }
 
         $conditions = $courseid > 0 ? ['course' => $courseid] : [];
@@ -52,32 +320,80 @@ class manage_exam_schedule {
             }
             throw $e;
         }
+
         $courses = $DB->get_records_menu('course', null, '', 'id, fullname');
+        $hasQuizIdCol = $dbman->field_exists('cbt', 'quizid');
+
+        // Fallback lookup for installations that haven't run DB upgrade yet.
+        $quizIdByCourseName = [];
+        if (!$hasQuizIdCol && $dbman->table_exists('quiz')) {
+            try {
+                $quizRows = $DB->get_records('quiz', $conditions, 'id ASC', 'id, course, name');
+                foreach ($quizRows as $qr) {
+                    $k = ((int)$qr->course) . '::' . strtolower(trim((string)$qr->name));
+                    $quizIdByCourseName[$k] = (int)$qr->id;
+                }
+            } catch (\Throwable $e) {
+                $quizIdByCourseName = [];
+            }
+        }
+
+        $resolvedQuizIds = [];
+        foreach ($records as $rec) {
+            $qid = 0;
+            if ($hasQuizIdCol && !empty($rec->quizid)) {
+                $qid = (int)$rec->quizid;
+            } else {
+                $k = ((int)$rec->course) . '::' . strtolower(trim((string)$rec->name));
+                if (isset($quizIdByCourseName[$k])) {
+                    $qid = $quizIdByCourseName[$k];
+                }
+            }
+            $resolvedQuizIds[(int)$rec->id] = $qid;
+        }
+
+        $questionIdsByQuiz = $includeQuestionIds
+            ? $this->get_quiz_question_ids_map(array_values($resolvedQuizIds))
+            : [];
 
         $result = [];
         foreach ($records as $rec) {
             $cid = (int)($rec->course ?? 0);
-            $result[] = [
-                'id' => (int)$rec->id,
+            $cbtId = (int)$rec->id;
+            $quizId = $resolvedQuizIds[$cbtId] ?? 0;
+            $duration = (int)($rec->timelimit ?? 0);
+
+            $item = [
+                'id' => $cbtId,
                 'course_id' => $cid,
                 'course_name' => (string)($courses[$cid] ?? 'Mata Pelajaran'),
                 'title' => (string)$rec->name,
                 'intro' => (string)($rec->intro ?? ''),
                 'time_open' => (int)($rec->timeopen ?? 0),
                 'time_close' => (int)($rec->timeclose ?? 0),
-                'duration_seconds' => (int)($rec->timelimit ?? 7200),
+                'duration_seconds' => $duration > 0 ? $duration : 5400,
                 'max_strikes' => (int)($rec->maxstrikes ?? 3),
                 'active_token' => (string)($rec->active_token ?? ''),
                 'token_expiry' => (int)($rec->token_expiry ?? 0),
                 'max_grade' => (float)($rec->grade ?? 100),
+                'moodle_quiz_id' => $quizId,
+                'source_type' => $quizId > 0 ? 'quiz' : 'cbt',
             ];
+
+            if ($includeQuestionIds) {
+                $item['question_ids'] = ($quizId > 0 && isset($questionIdsByQuiz[$quizId]))
+                    ? $questionIdsByQuiz[$quizId]
+                    : [];
+            }
+
+            $result[] = $item;
         }
 
         return $result;
     }
 
     /**
-     * Create or update an exam schedule.
+     * Create or update an exam schedule (and propagate metadata changes back to linked mdl_quiz).
      *
      * @param array $data [ 'id' => ?int, 'course_id' => int, 'title' => string, 'time_open' => int, 'time_close' => int, 'duration_seconds' => int, 'max_strikes' => int, 'active_token' => string ]
      * @return array [ 'success' => bool, 'cbt_id' => int, 'message' => string ]
@@ -135,6 +451,30 @@ class manage_exam_schedule {
 
             $DB->update_record('cbt', $existing);
 
+            // Propagate schedule updates back to linked Moodle Quiz when present.
+            try {
+                $dbman = $DB->get_manager();
+                if ($dbman->table_exists('quiz')) {
+                    $linkedQuiz = null;
+                    if ($dbman->field_exists('cbt', 'quizid') && !empty($existing->quizid)) {
+                        $linkedQuiz = $DB->get_record('quiz', ['id' => (int)$existing->quizid]);
+                    }
+                    if ($linkedQuiz) {
+                        $linkedQuiz->name = $title;
+                        $linkedQuiz->timeopen = $time_open;
+                        $linkedQuiz->timeclose = $time_close;
+                        $linkedQuiz->timelimit = $duration;
+                        $linkedQuiz->timemodified = $now;
+                        $DB->update_record('quiz', $linkedQuiz);
+                        if (function_exists('rebuild_course_cache')) {
+                            rebuild_course_cache((int)$linkedQuiz->course, true);
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                debugging('mod_cbt linked quiz update skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+            }
+
             return [
                 'success' => true,
                 'cbt_id' => (int)$existing->id,
@@ -145,6 +485,9 @@ class manage_exam_schedule {
         // Create new CBT activity instance
         $cbt = new \stdClass();
         $cbt->course = $course_id;
+        if ($DB->get_manager()->field_exists('cbt', 'quizid')) {
+            $cbt->quizid = 0;
+        }
         $cbt->name = $title;
         $cbt->intro = '<p>Ujian CBT Aksaventra Headless</p>';
         $cbt->introformat = FORMAT_HTML;
@@ -168,4 +511,3 @@ class manage_exam_schedule {
         ];
     }
 }
-

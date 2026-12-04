@@ -83,16 +83,53 @@ class observer {
     }
 
     public static function on_course_module_changed(\core\event\base $event): void {
+        global $DB;
         $other = $event->other ?? [];
-        $modulename = $other['modulename'] ?? '';
-        if ($modulename !== 'cbt') {
+        $modulename = (string)($other['modulename'] ?? '');
+        if ($modulename !== 'cbt' && $modulename !== 'quiz') {
             return;
         }
         $action = (strpos((string)$event->eventname, 'deleted') !== false) ? 'deleted' : 'updated';
         if (strpos((string)$event->eventname, 'created') !== false) {
             $action = 'created';
         }
-        self::dispatch('cbt', $action, (int)($other['instanceid'] ?? $event->objectid));
+        $instanceid = (int)($other['instanceid'] ?? $event->objectid);
+
+        if ($modulename === 'quiz') {
+            if ($action === 'deleted') {
+                $cbtid = 0;
+                try {
+                    $dbman = $DB->get_manager();
+                    if ($dbman->table_exists('cbt') && $dbman->field_exists('cbt', 'quizid') && $instanceid > 0) {
+                        $mirror = $DB->get_record('cbt', ['quizid' => $instanceid], 'id', IGNORE_MULTIPLE);
+                        if ($mirror) {
+                            $hasAttempts = $dbman->table_exists('cbt_attempts')
+                                && $DB->record_exists('cbt_attempts', ['cbtid' => (int)$mirror->id]);
+                            if (!$hasAttempts) {
+                                $cbtid = (int)$mirror->id;
+                                if ($dbman->table_exists('cbt_roster')) {
+                                    $DB->delete_records('cbt_roster', ['cbtid' => $cbtid]);
+                                }
+                                $DB->delete_records('cbt', ['id' => $cbtid]);
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    debugging('mod_cbt quiz deletion mirror cleanup skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+                }
+                if ($cbtid > 0) {
+                    self::dispatch('cbt', 'deleted', $cbtid, ['modulename' => 'quiz', 'quizid' => $instanceid]);
+                } else {
+                    self::dispatch('cbt', 'updated', 0, ['modulename' => 'quiz', 'quizid' => $instanceid]);
+                }
+                return;
+            }
+
+            self::dispatch('cbt', $action, $instanceid, ['modulename' => 'quiz', 'quizid' => $instanceid]);
+            return;
+        }
+
+        self::dispatch('cbt', $action, $instanceid);
     }
 
     public static function on_question_changed(\core\event\base $event): void {
