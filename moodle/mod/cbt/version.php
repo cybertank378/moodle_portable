@@ -24,10 +24,10 @@
 
 defined('MOODLE_INTERNAL') || die();
 
-$plugin->version   = 2026120401;       // The current module version (Date: YYYYMMDDXX).
+$plugin->version   = 2026120601;       // The current module version (Date: YYYYMMDDXX).
 $plugin->requires  = 2020061518;       // Requires Moodle 3.9.18+ (compatible with Moodle 3.9 - 5.x).
 $plugin->component = 'mod_cbt';        // Full name of the plugin.
 $plugin->maturity  = MATURITY_STABLE;
-$plugin->release   = 'v1.3.4';
+$plugin->release   = 'v1.3.5';
 $plugin->cron      = 0;
 

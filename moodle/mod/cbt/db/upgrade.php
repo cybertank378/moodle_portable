@@ -275,6 +275,34 @@ function xmldb_cbt_upgrade($oldversion) {
         upgrade_mod_savepoint(true, 2026120401, 'cbt');
     }
 
+    if ($oldversion < 2026120601) {
+        // Attach built-in Moodle fallback Web Services (core_enrol_get_enrolled_users, mod_quiz_get_quizzes_by_courses)
+        // to mod_cbt_service and refresh db/events.php observers (course_category_* & user_enrolment_*).
+        $service = $DB->get_record('external_services', ['shortname' => 'mod_cbt_service']);
+        if ($service) {
+            $optional_core_functions = [
+                'core_enrol_get_enrolled_users',
+                'mod_quiz_get_quizzes_by_courses',
+            ];
+            foreach ($optional_core_functions as $core_fn) {
+                if ($DB->record_exists('external_functions', ['name' => $core_fn])) {
+                    $opt_link = $DB->get_record('external_services_functions', [
+                        'externalserviceid' => $service->id,
+                        'functionname' => $core_fn,
+                    ]);
+                    if (!$opt_link) {
+                        $opt_link = new stdClass();
+                        $opt_link->externalserviceid = $service->id;
+                        $opt_link->functionname = $core_fn;
+                        $DB->insert_record('external_services_functions', $opt_link);
+                    }
+                }
+            }
+        }
+
+        upgrade_mod_savepoint(true, 2026120601, 'cbt');
+    }
+
     return true;
 }
 
