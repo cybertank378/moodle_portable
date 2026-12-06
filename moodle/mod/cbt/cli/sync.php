@@ -808,6 +808,19 @@ try {
         $pdo->exec("CREATE INDEX IF NOT EXISTS \"Subject_categoryId_isVisible_idx\" ON \"Subject\" (\"categoryId\", \"isVisible\");");
 
         $pdo->exec("
+            CREATE TABLE IF NOT EXISTS \"SubjectTeacher\" (
+                \"id\" VARCHAR(191) NOT NULL PRIMARY KEY,
+                \"subjectId\" VARCHAR(191) NOT NULL,
+                \"userId\" VARCHAR(191) NOT NULL,
+                \"createdAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                CONSTRAINT \"SubjectTeacher_subjectId_userId_key\" UNIQUE (\"subjectId\", \"userId\"),
+                CONSTRAINT \"SubjectTeacher_subjectId_fkey\" FOREIGN KEY (\"subjectId\") REFERENCES \"Subject\" (\"id\") ON DELETE CASCADE ON UPDATE CASCADE,
+                CONSTRAINT \"SubjectTeacher_userId_fkey\" FOREIGN KEY (\"userId\") REFERENCES \"User\" (\"id\") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS \"SubjectTeacher_userId_idx\" ON \"SubjectTeacher\" (\"userId\");
+        ");
+
+        $pdo->exec("
             CREATE TABLE IF NOT EXISTS \"Question\" (
                 \"id\" VARCHAR(191) NOT NULL PRIMARY KEY,
                 \"moodleQuestionId\" INTEGER NULL UNIQUE,
@@ -997,6 +1010,19 @@ try {
         if (!$stmt_has_catid->fetch()) {
             $pdo->exec("ALTER TABLE `Subject` ADD COLUMN `categoryId` VARCHAR(191) NULL AFTER `isVisible`");
         }
+
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `SubjectTeacher` (
+                `id` VARCHAR(191) NOT NULL PRIMARY KEY,
+                `subjectId` VARCHAR(191) NOT NULL,
+                `userId` VARCHAR(191) NOT NULL,
+                `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                UNIQUE INDEX `SubjectTeacher_subjectId_userId_key` (`subjectId`, `userId`),
+                INDEX `SubjectTeacher_userId_idx` (`userId`),
+                CONSTRAINT `SubjectTeacher_subjectId_fkey` FOREIGN KEY (`subjectId`) REFERENCES `Subject` (`id`) ON DELETE CASCADE ON UPDATE CASCADE,
+                CONSTRAINT `SubjectTeacher_userId_fkey` FOREIGN KEY (`userId`) REFERENCES `User` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
 
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS `Question` (
@@ -1272,12 +1298,44 @@ try {
     }
     $log_progress("  -> Subject selesai: {$course_count}");
 
-    // 1. SINKRONISASI KELAS (COHORT)
+    // 1. SINKRONISASI KELAS (COHORT) - konsolidasi cohort per-siswa seperti 7A_001 -> 7A
     $log_progress("Tahap 1: Menyinkronkan ClassGroup (Cohorts)...");
     $cohorts = $DB->get_records('cohort', null, 'name ASC', 'id, name, idnumber, description');
     $cohort_map = [];
     $class_name_map = [];
     $class_count = 0;
+
+    $normalize_class_name = static function (string $rawName, array $siblings = []): string {
+        $trimmed = trim($rawName);
+        if ($trimmed === '') {
+            return '';
+        }
+        if (preg_match('/^(.+?)[_-](\d{3,4})$/', $trimmed, $m)) {
+            $base = trim($m[1]);
+            if ($base !== '') {
+                return $base;
+            }
+        }
+        if (preg_match('/^(.+?)[_-](\d{2})$/', $trimmed, $m2) && count($siblings) > 1) {
+            $base = trim($m2[1]);
+            if ($base !== '') {
+                $baseLower = mb_strtolower($base);
+                $matches = 0;
+                foreach ($siblings as $sib) {
+                    if (preg_match('/^(.+?)[_-](\d{2})$/', trim((string)$sib), $sm)
+                        && mb_strtolower(trim($sm[1])) === $baseLower) {
+                        $matches++;
+                        if ($matches >= 2) {
+                            return $base;
+                        }
+                    }
+                }
+            }
+        }
+        return $trimmed;
+    };
+
+    $all_cohort_names = array_map(fn($cr) => (string)$cr->name, array_values($cohorts));
 
     $stmt_cg_select = $prepare_sql("SELECT `id` FROM `ClassGroup` WHERE `moodleId` = ? OR `name` = ? LIMIT 1");
     $stmt_cg_select_by_name = $prepare_sql("SELECT `id`, `name` FROM `ClassGroup` WHERE `name` = ? LIMIT 1");
@@ -1287,9 +1345,21 @@ try {
 
     $pdo->beginTransaction();
     foreach ($cohorts as $c) {
-        $name = trim($c->name);
-        $code = !empty($c->idnumber) ? trim($c->idnumber) : $name;
-        $desc = strip_tags((string)($c->description ?? ''));
+        $raw_name = trim($c->name);
+        if ($raw_name === '') {
+            continue;
+        }
+        $name = $normalize_class_name($raw_name, $all_cohort_names);
+        $class_key = mb_strtolower($name);
+
+        if (isset($class_name_map[$class_key])) {
+            $cohort_map[(int)$c->id] = $class_name_map[$class_key];
+            continue;
+        }
+
+        $is_exact = (mb_strtolower($raw_name) === $class_key);
+        $code = $is_exact && !empty($c->idnumber) ? trim($c->idnumber) : $name;
+        $desc = $is_exact ? strip_tags((string)($c->description ?? '')) : "Kelas {$name}";
 
         $stmt_cg_select->execute([(int)$c->id, $name]);
         $row = $stmt_cg_select->fetch();
@@ -1306,7 +1376,7 @@ try {
             'name' => $name,
         ];
         $cohort_map[(int)$c->id] = $entry;
-        $class_name_map[mb_strtolower($name)] = $entry;
+        $class_name_map[$class_key] = $entry;
         $class_count++;
     }
     $pdo->commit();
@@ -1421,9 +1491,10 @@ try {
             $fullname = $firstname !== '' ? $firstname : ($lastname !== '' && $lastname !== '-' ? $lastname : $uname);
 
             if ($lastname !== '' && $lastname !== '-') {
-                $classKey = mb_strtolower($lastname);
+                $normalized_last = $normalize_class_name($lastname);
+                $classKey = mb_strtolower($normalized_last);
                 if (!isset($class_name_map[$classKey])) {
-                    $stmt_cg_select_by_name->execute([$lastname]);
+                    $stmt_cg_select_by_name->execute([$normalized_last]);
                     $cg_existing = $stmt_cg_select_by_name->fetch();
                     if ($cg_existing) {
                         $class_name_map[$classKey] = [
@@ -1432,10 +1503,10 @@ try {
                         ];
                     } else {
                         $new_cg_id = generate_uuid_v4();
-                        $stmt_cg_insert_auto->execute([$new_cg_id, $lastname, $lastname, "Kelas {$lastname}"]);
+                        $stmt_cg_insert_auto->execute([$new_cg_id, $normalized_last, $normalized_last, "Kelas {$normalized_last}"]);
                         $class_name_map[$classKey] = [
                             'id' => $new_cg_id,
-                            'name' => $lastname,
+                            'name' => $normalized_last,
                         ];
                         $class_count++;
                     }

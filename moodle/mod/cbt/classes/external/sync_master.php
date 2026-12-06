@@ -380,6 +380,33 @@ class sync_master extends external_api {
             $enrolledByCourse = [];
         }
 
+        // Collect course-assigned teachers (editingteacher, coursecreator, course manager) per course
+        $teachersByCourse = [];
+        try {
+            $teacherRows = $DB->get_records_sql(
+                "SELECT ra.id, ctx.instanceid AS courseid, ra.userid
+                   FROM {role_assignments} ra
+                   JOIN {role} r ON r.id = ra.roleid
+                   JOIN {context} ctx ON ctx.id = ra.contextid
+                   JOIN {user} u ON u.id = ra.userid
+                  WHERE ctx.contextlevel = :ctxlevel
+                    AND u.deleted = 0
+                    AND u.suspended = 0
+                    AND (r.shortname IN ('editingteacher', 'coursecreator', 'manager')
+                         OR r.archetype IN ('editingteacher', 'coursecreator', 'manager'))",
+                ['ctxlevel' => CONTEXT_COURSE]
+            );
+            foreach ($teacherRows as $tr) {
+                $tcid = (int)$tr->courseid;
+                $tuid = (int)$tr->userid;
+                if ($tcid > 1 && $tuid > 0) {
+                    $teachersByCourse[$tcid][$tuid] = $tuid;
+                }
+            }
+        } catch (\Throwable $e) {
+            $teachersByCourse = [];
+        }
+
         $courses = [];
         foreach ($records as $c) {
             $catid = (int)($c->category ?? 0);
@@ -420,6 +447,7 @@ class sync_master extends external_api {
                 'parent_category_name' => $parentCatObj ? trim((string)$parentCatObj->name) : '',
                 'parent_category_visible' => $parentVisible,
                 'enrolled_user_ids' => $enrolledByCourse[(int)$c->id] ?? [],
+                'teacher_user_ids' => isset($teachersByCourse[(int)$c->id]) ? array_values($teachersByCourse[(int)$c->id]) : [],
             ];
         }
         return $courses;
