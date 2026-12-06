@@ -1899,6 +1899,74 @@ try {
     }
     $log_progress("  -> Exam selesai: {$cbt_count}");
 
+    // 7. Sync Moodle Course Enrolments & CBT Roster into Exam Participants (Attempt table with deviceHash='unbound')
+    $roster_sync_count = 0;
+    if (!empty($schedules)) {
+        try {
+            $user_uuid_by_moodle = [];
+            $u_sql = $is_pgsql
+                ? 'SELECT "id", "moodleUserId" FROM "User" WHERE "moodleUserId" IS NOT NULL AND "role" = \'STUDENT\' AND "isActive" = TRUE'
+                : 'SELECT id, moodleUserId FROM User WHERE moodleUserId IS NOT NULL AND role = \'STUDENT\' AND isActive = 1';
+            foreach ($pdo->query($u_sql)->fetchAll() as $urow) {
+                $mid = (int)($urow['moodleUserId'] ?? $urow['moodleuserid'] ?? 0);
+                if ($mid > 0) {
+                    $user_uuid_by_moodle[$mid] = (string)$urow['id'];
+                }
+            }
+
+            $exam_uuid_by_cbt = [];
+            $e_sql = $is_pgsql
+                ? 'SELECT "id", "moodleCbtId" FROM "Exam"'
+                : 'SELECT id, moodleCbtId FROM Exam';
+            foreach ($pdo->query($e_sql)->fetchAll() as $exrow) {
+                $mcid = (int)($exrow['moodleCbtId'] ?? $exrow['moodlecbtid'] ?? 0);
+                if ($mcid > 0) {
+                    $exam_uuid_by_cbt[$mcid] = (string)$exrow['id'];
+                }
+            }
+
+            $stmt_roster_upsert = $is_pgsql
+                ? $pdo->prepare('
+                    INSERT INTO "Attempt" ("id", "examId", "userId", "status", "deviceHash", "ipAddress", "questionOrder", "answersJson", "syncVersion", "syncedToMoodle", "startedAt", "lastHeartbeatAt", "createdAt", "updatedAt")
+                    VALUES (?, ?, ?, \'IN_PROGRESS\', \'unbound\', \'0.0.0.0\', \'[]\'::jsonb, \'{}\'::jsonb, 0, FALSE, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
+                    ON CONFLICT ("examId", "userId") DO NOTHING
+                ')
+                : $pdo->prepare('
+                    INSERT IGNORE INTO Attempt (id, examId, userId, status, deviceHash, ipAddress, questionOrder, answersJson, syncVersion, syncedToMoodle, startedAt, lastHeartbeatAt, createdAt, updatedAt)
+                    VALUES (?, ?, ?, \'IN_PROGRESS\', \'unbound\', \'0.0.0.0\', \'[]\', \'{}\', 0, 0, NOW(3), NOW(3), NOW(3), NOW(3))
+                ');
+
+            $pdo->beginTransaction();
+            foreach ($schedules as $ex) {
+                $cbt_id = (int)($ex['id'] ?? 0);
+                $exam_uuid = $exam_uuid_by_cbt[$cbt_id] ?? '';
+                if ($exam_uuid === '') {
+                    continue;
+                }
+                $enrolled_uids = isset($ex['enrolled_user_ids']) && is_array($ex['enrolled_user_ids'])
+                    ? $ex['enrolled_user_ids']
+                    : [];
+                foreach ($enrolled_uids as $muid) {
+                    $student_uuid = $user_uuid_by_moodle[(int)$muid] ?? '';
+                    if ($student_uuid === '') {
+                        continue;
+                    }
+                    $stmt_roster_upsert->execute([generate_uuid_v4(), $exam_uuid, $student_uuid]);
+                    $roster_sync_count += (int)$stmt_roster_upsert->rowCount();
+                }
+            }
+            if ($pdo->inTransaction()) {
+                $pdo->commit();
+            }
+            $log_progress("  -> Peserta terdaftar course ke ujian selesai: {$roster_sync_count} penugasan baru");
+        } catch (Throwable $rosterErr) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $exam_sync_errors[] = 'Roster sync warning: ' . $rosterErr->getMessage();
+        }
+    }
+
     if (!empty($cli_db_options['save-config']) && function_exists('set_config')) {
         if (!empty($cli_db_options['db-url'])) {
             set_config('cbt_db_url', trim((string)$cli_db_options['db-url']), 'mod_cbt');
