@@ -753,6 +753,53 @@ class manage_classes_and_users {
             }
         }
 
+        // Fallback to Moodle Course Groups (mdl_groups_members) when a school uses Course Groups instead of Cohorts
+        $courseGroupNameByUser = [];
+        try {
+            if ($DB->get_manager()->table_exists('groups_members') && $DB->get_manager()->table_exists('groups')) {
+                $groupRows = $DB->get_records_sql(
+                    "SELECT gm.id, gm.userid, g.name AS group_name
+                       FROM {groups_members} gm
+                       JOIN {groups} g ON g.id = gm.groupid
+                   ORDER BY gm.id ASC"
+                );
+                foreach ($groupRows as $gr) {
+                    $guid = (int)$gr->userid;
+                    $gname = trim((string)($gr->group_name ?? ''));
+                    if ($guid > 0 && $gname !== '' && !isset($courseGroupNameByUser[$guid])) {
+                        $courseGroupNameByUser[$guid] = $gname;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            debugging('Course group fallback lookup skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
+
+        // Collect active course enrolments per student so course-enrolled students map directly to exams
+        $enrolledCoursesByUser = [];
+        try {
+            if ($DB->get_manager()->table_exists('enrol') && $DB->get_manager()->table_exists('user_enrolments')) {
+                $enrolRows = $DB->get_records_sql(
+                    "SELECT ue.id, ue.userid, e.courseid
+                       FROM {user_enrolments} ue
+                       JOIN {enrol} e ON e.id = ue.enrolid
+                      WHERE e.status = 0
+                        AND ue.status = 0
+                        AND e.courseid > 1
+                   ORDER BY e.courseid ASC"
+                );
+                foreach ($enrolRows as $er) {
+                    $euid = (int)$er->userid;
+                    $ecid = (int)$er->courseid;
+                    if ($euid > 0 && $ecid > 1) {
+                        $enrolledCoursesByUser[$euid][$ecid] = $ecid;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            debugging('Student course enrolments lookup skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
+
         $list = [];
         foreach ($records as $u) {
             $uid = (int)$u->id;
@@ -767,7 +814,9 @@ class manage_classes_and_users {
 
             if ($role === 'STUDENT') {
                 $resolvedFullName = $firstname !== '' ? $firstname : ($lastname !== '' && $lastname !== '-' ? $lastname : (string)$u->username);
-                $resolvedClassName = ($lastname !== '' && $lastname !== '-') ? $lastname : ($usermap[$uid]['class_name'] ?? '');
+                $resolvedClassName = ($lastname !== '' && $lastname !== '-')
+                    ? $lastname
+                    : ($usermap[$uid]['class_name'] ?? ($courseGroupNameByUser[$uid] ?? ''));
             } else {
                 $resolvedFullName = trim($firstname . ($lastname !== '' && $lastname !== '-' ? ' ' . $lastname : ''));
                 if ($resolvedFullName === '') {
@@ -786,6 +835,9 @@ class manage_classes_and_users {
                 'moodle_roles' => implode(',', array_keys($userroleshorts[$uid] ?? [])),
                 'class_id' => $role === 'STUDENT' ? ($usermap[$uid]['class_id'] ?? 0) : 0,
                 'class_name' => $resolvedClassName,
+                'enrolled_course_ids' => $role === 'STUDENT' && isset($enrolledCoursesByUser[$uid])
+                    ? array_values($enrolledCoursesByUser[$uid])
+                    : [],
             ];
         }
 

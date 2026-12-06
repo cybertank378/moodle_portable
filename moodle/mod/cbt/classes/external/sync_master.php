@@ -85,19 +85,40 @@ class sync_master extends external_api {
                 $exams = $uc->list_schedules(0, true);
                 $examSyncErrors = $uc->get_last_sync_errors();
                 $referencedIds = [];
+                $enrolledUserIdSet = [];
                 foreach ($exams as $ex) {
                     if (!empty($ex['question_ids']) && is_array($ex['question_ids'])) {
                         foreach ($ex['question_ids'] as $rqid) {
                             $referencedIds[(int)$rqid] = (int)$rqid;
                         }
                     }
+                    if (!empty($ex['enrolled_user_ids']) && is_array($ex['enrolled_user_ids'])) {
+                        foreach ($ex['enrolled_user_ids'] as $euid) {
+                            $enrolledUserIdSet[(int)$euid] = true;
+                        }
+                    }
                 }
                 $examQuestions = !empty($referencedIds)
                     ? self::fetch_questions(array_values($referencedIds))
                     : [];
+                $enrolledStudents = [];
+                if (!empty($enrolledUserIdSet)) {
+                    try {
+                        $groupsUc = new manage_classes_and_users();
+                        $allStudents = $groupsUc->list_all_students();
+                        foreach ($allStudents as $stu) {
+                            if (isset($enrolledUserIdSet[(int)($stu['user_id'] ?? 0)])) {
+                                $enrolledStudents[] = $stu;
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                        debugging('pull_exams enrolled students fetch skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+                    }
+                }
                 $result = [
                     'exams' => $exams,
                     'questions' => $examQuestions,
+                    'students' => $enrolledStudents,
                     'errors' => $examSyncErrors,
                 ];
                 break;
@@ -350,6 +371,15 @@ class sync_master extends external_api {
             $catById = [];
         }
 
+        $enrolledByCourse = [];
+        try {
+            $examScheduleUc = new manage_exam_schedule();
+            $allCourseIds = array_map(fn($cr) => (int)$cr->id, array_values($records));
+            $enrolledByCourse = $examScheduleUc->get_course_enrolled_student_ids_map($allCourseIds);
+        } catch (\Throwable $e) {
+            $enrolledByCourse = [];
+        }
+
         $courses = [];
         foreach ($records as $c) {
             $catid = (int)($c->category ?? 0);
@@ -389,6 +419,7 @@ class sync_master extends external_api {
                 'parent_category_id' => $parentCatId,
                 'parent_category_name' => $parentCatObj ? trim((string)$parentCatObj->name) : '',
                 'parent_category_visible' => $parentVisible,
+                'enrolled_user_ids' => $enrolledByCourse[(int)$c->id] ?? [],
             ];
         }
         return $courses;

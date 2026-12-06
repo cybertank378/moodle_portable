@@ -52,6 +52,147 @@ class manage_exam_schedule {
     }
 
     /**
+     * Batch-fetch enrolled student user IDs per Moodle course (mdl_enrol + mdl_user_enrolments),
+     * excluding site admins and users holding staff roles (manager, coursecreator, editingteacher, teacher).
+     *
+     * @param int[] $courseIds
+     * @return array<int, int[]> Map of course_id => sorted student user_ids
+     */
+    public function get_course_enrolled_student_ids_map(array $courseIds = []): array {
+        global $DB, $CFG;
+
+        $dbman = $DB->get_manager();
+        if (!$dbman->table_exists('enrol') || !$dbman->table_exists('user_enrolments')) {
+            return [];
+        }
+
+        $cleanCourseIds = array_values(array_unique(array_filter(array_map('intval', $courseIds), fn($id) => $id > 1)));
+        if (!empty($courseIds) && empty($cleanCourseIds)) {
+            return [];
+        }
+
+        $siteAdminIds = [];
+        foreach (explode(',', (string)($CFG->siteadmins ?? '')) as $rawAdminId) {
+            $aid = (int)trim($rawAdminId);
+            if ($aid > 0) {
+                $siteAdminIds[$aid] = true;
+            }
+        }
+
+        // Identify global staff (system/category managers, coursecreators, editingteachers, teachers)
+        // and per-course staff so teachers enrolled in a course are never added as student test-takers.
+        $globalStaffIds = $siteAdminIds;
+        $courseStaffIds = [];
+        try {
+            $roleSql = "SELECT ra.id, ra.userid, r.shortname, r.archetype, ctx.contextlevel, ctx.instanceid
+                          FROM {role_assignments} ra
+                          JOIN {role} r ON r.id = ra.roleid
+                          JOIN {context} ctx ON ctx.id = ra.contextid";
+            $roleRows = $DB->get_records_sql($roleSql);
+            foreach ($roleRows as $rr) {
+                $uid = (int)$rr->userid;
+                $short = strtolower(trim((string)($rr->shortname ?? '')));
+                $arch = strtolower(trim((string)($rr->archetype ?? '')));
+                $isStaffRole = in_array($short, ['manager', 'coursecreator', 'editingteacher', 'teacher'], true)
+                    || in_array($arch, ['manager', 'coursecreator', 'editingteacher', 'teacher'], true);
+                if (!$isStaffRole) {
+                    continue;
+                }
+                $ctxLevel = (int)$rr->contextlevel;
+                if ($ctxLevel === CONTEXT_SYSTEM || $ctxLevel === CONTEXT_COURSECAT) {
+                    $globalStaffIds[$uid] = true;
+                } else if ($ctxLevel === CONTEXT_COURSE) {
+                    $courseStaffIds[(int)$rr->instanceid][$uid] = true;
+                }
+            }
+        } catch (\Throwable $e) {
+            debugging('mod_cbt course staff role lookup skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
+
+        $params = ['guest' => 'guest'];
+        $courseFilterSql = 'e.courseid > 1';
+        if (!empty($cleanCourseIds)) {
+            list($inSql, $inParams) = $DB->get_in_or_equal($cleanCourseIds, SQL_PARAMS_NAMED, 'cid');
+            $courseFilterSql = "e.courseid {$inSql}";
+            $params = array_merge($params, $inParams);
+        }
+
+        $sql = "SELECT ue.id, e.courseid, ue.userid
+                  FROM {user_enrolments} ue
+                  JOIN {enrol} e ON e.id = ue.enrolid
+                  JOIN {user} u ON u.id = ue.userid
+                 WHERE e.status = 0
+                   AND ue.status = 0
+                   AND u.deleted = 0
+                   AND u.suspended = 0
+                   AND u.username <> :guest
+                   AND {$courseFilterSql}
+              ORDER BY e.courseid ASC, ue.userid ASC";
+
+        $enrolMap = [];
+        try {
+            $rows = $DB->get_records_sql($sql, $params);
+            foreach ($rows as $row) {
+                $cid = (int)$row->courseid;
+                $uid = (int)$row->userid;
+                if ($cid <= 1 || $uid <= 0) {
+                    continue;
+                }
+                if (isset($globalStaffIds[$uid]) || isset($courseStaffIds[$cid][$uid])) {
+                    continue;
+                }
+                $enrolMap[$cid][$uid] = $uid;
+            }
+        } catch (\Throwable $e) {
+            debugging('mod_cbt course enrolment query skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
+
+        $finalMap = [];
+        foreach ($enrolMap as $cid => $uidSet) {
+            $vals = array_values($uidSet);
+            sort($vals, SORT_NUMERIC);
+            $finalMap[(int)$cid] = $vals;
+        }
+        return $finalMap;
+    }
+
+    /**
+     * Batch-fetch explicit CBT room/seat roster entries (mdl_cbt_roster) per CBT ID.
+     *
+     * @param int[] $cbtIds
+     * @return array<int, array<int, array{user_id:int, room_code:string, seat_number:string}>>
+     */
+    private function get_cbt_roster_map(array $cbtIds): array {
+        global $DB;
+
+        $cleanIds = array_values(array_unique(array_filter(array_map('intval', $cbtIds), fn($id) => $id > 0)));
+        if (empty($cleanIds) || !$DB->get_manager()->table_exists('cbt_roster')) {
+            return [];
+        }
+
+        $rosterMap = [];
+        try {
+            list($inSql, $inParams) = $DB->get_in_or_equal($cleanIds, SQL_PARAMS_NAMED, 'rcbt');
+            $rows = $DB->get_records_select('cbt_roster', "cbtid {$inSql}", $inParams, 'id ASC');
+            foreach ($rows as $r) {
+                $cid = (int)$r->cbtid;
+                $uid = (int)$r->userid;
+                if ($cid > 0 && $uid > 0) {
+                    $rosterMap[$cid][] = [
+                        'user_id' => $uid,
+                        'room_code' => (string)($r->room_code ?? 'LAB-01'),
+                        'seat_number' => (string)($r->seat_number ?? ''),
+                    ];
+                }
+            }
+        } catch (\Throwable $e) {
+            debugging('mod_cbt cbt_roster batch lookup skipped: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
+
+        return $rosterMap;
+    }
+
+    /**
      * Fetch all active standard Moodle Quiz (mdl_quiz) records across courses.
      *
      * @param int $courseid Optional course ID filter (0 for all courses)
@@ -531,12 +672,42 @@ class manage_exam_schedule {
             ? $this->get_quiz_question_ids_map($allQuizIdsForLookup)
             : [];
 
+        // Collect all referenced course IDs and CBT IDs to attach course-enrolled students & room/seat rosters.
+        $referencedCourseIds = [];
+        $referencedCbtIds = [];
+        foreach ($records as $rec) {
+            if ((int)($rec->course ?? 0) > 1) {
+                $referencedCourseIds[] = (int)$rec->course;
+            }
+            if ((int)$rec->id > 0) {
+                $referencedCbtIds[] = (int)$rec->id;
+            }
+        }
+        foreach ($fallbackQuizzes as $quiz) {
+            if ((int)($quiz->course ?? 0) > 1) {
+                $referencedCourseIds[] = (int)$quiz->course;
+            }
+        }
+        $enrolledByCourse = $this->get_course_enrolled_student_ids_map($referencedCourseIds);
+        $rosterByCbt = $this->get_cbt_roster_map($referencedCbtIds);
+
         $result = [];
         foreach ($records as $rec) {
             $cid = (int)($rec->course ?? 0);
             $cbtId = (int)$rec->id;
             $quizId = $resolvedQuizIds[$cbtId] ?? 0;
             $duration = (int)($rec->timelimit ?? 0);
+            $courseEnrolled = $enrolledByCourse[$cid] ?? [];
+            $cbtRoster = $rosterByCbt[$cbtId] ?? [];
+            $mergedUserIds = [];
+            foreach ($courseEnrolled as $euid) {
+                $mergedUserIds[(int)$euid] = (int)$euid;
+            }
+            foreach ($cbtRoster as $rEntry) {
+                $mergedUserIds[(int)$rEntry['user_id']] = (int)$rEntry['user_id'];
+            }
+            $enrolledUserIds = array_values($mergedUserIds);
+            sort($enrolledUserIds, SORT_NUMERIC);
 
             $item = [
                 'id' => $cbtId,
@@ -553,6 +724,8 @@ class manage_exam_schedule {
                 'max_grade' => (float)($rec->grade ?? 100),
                 'moodle_quiz_id' => $quizId,
                 'source_type' => $quizId > 0 ? 'quiz' : 'cbt',
+                'enrolled_user_ids' => $enrolledUserIds,
+                'roster' => $cbtRoster,
             ];
 
             if ($includeQuestionIds) {
@@ -588,6 +761,8 @@ class manage_exam_schedule {
                 'max_grade' => (float)($quiz->grade ?? 100),
                 'moodle_quiz_id' => $qid,
                 'source_type' => 'quiz',
+                'enrolled_user_ids' => $enrolledByCourse[$cid] ?? [],
+                'roster' => [],
             ];
 
             if ($includeQuestionIds) {

@@ -172,6 +172,9 @@ if ($existing_timelimit === false || $existing_timelimit === '' || $existing_tim
 if ($existing_maxstrikes === false || $existing_maxstrikes === '' || $existing_maxstrikes === null) {
     set_config('default_maxstrikes', 3, 'mod_cbt');
 }
+if (!empty($options['remote']) && function_exists('set_config')) {
+    set_config('cbt_sync_mode', 'remote', 'mod_cbt');
+}
 cli_writeln("  -> Portal URL : {$portal_url}");
 cli_writeln("  -> Exam URL   : {$nextjs_url}");
 
@@ -267,6 +270,27 @@ foreach ($required_functions as $func_name => $classname) {
         $DB->insert_record('external_services_functions', $link);
     }
     $linked_funcs++;
+}
+
+// Also link standard Moodle fallback functions (core_enrol_get_enrolled_users, mod_quiz_get_quizzes_by_courses) when available
+$optional_core_functions = [
+    'core_enrol_get_enrolled_users',
+    'mod_quiz_get_quizzes_by_courses',
+];
+foreach ($optional_core_functions as $core_fn) {
+    if ($DB->record_exists('external_functions', ['name' => $core_fn])) {
+        $opt_link = $DB->get_record('external_services_functions', [
+            'externalserviceid' => $service->id,
+            'functionname' => $core_fn,
+        ]);
+        if (!$opt_link) {
+            $opt_link = new stdClass();
+            $opt_link->externalserviceid = $service->id;
+            $opt_link->functionname = $core_fn;
+            $DB->insert_record('external_services_functions', $opt_link);
+        }
+        $linked_funcs++;
+    }
 }
 cli_writeln("  -> {$linked_funcs} fungsi API berhasil dihubungkan ke mod_cbt_service.");
 
@@ -470,7 +494,7 @@ if ($should_run_db_sync && file_exists($sync_script)) {
     }
     include($sync_script);
 } else {
-    cli_writeln("[8/8] Melewati sinkronisasi database langsung (cli/sync.php) — Next.js & DB berada di server terpisah.");
+    cli_writeln("[8/8] Melewati sinkronisasi database langsung (cli/sync.php), Next.js & DB berada di server terpisah.");
     cli_writeln("  -> Untuk sinkronisasi awal lintas server, klik tombol 'Sinkronkan Moodle' di Dashboard Admin Next.js");
     cli_writeln("     (atau panggil POST {$portal_url}/api/sync/moodle) yang menggunakan REST WebService (mod_cbt_sync_master).");
     cli_writeln("  -> Jika database Next.js memang dapat diakses lewat jaringan/VPN, set env CBT_DB_HOST lalu jalankan dengan --force-db-sync.");
