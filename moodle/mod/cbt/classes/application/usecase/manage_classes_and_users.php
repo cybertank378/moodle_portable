@@ -271,7 +271,50 @@ class manage_classes_and_users {
     }
 
     /**
+     * Normalize per-student cohort/class names (e.g. "7A_001" -> "7A", "8B-012" -> "8B")
+     * so one class group holds many students and each student belongs to 1 class group.
+     *
+     * @param string $rawName
+     * @param string[] $siblingNames
+     * @return string
+     */
+    public static function normalize_class_group_name(string $rawName, array $siblingNames = []): string {
+        $trimmed = trim($rawName);
+        if ($trimmed === '') {
+            return '';
+        }
+
+        if (preg_match('/^(.+?)[_-](\d{3,4})$/', $trimmed, $m)) {
+            $base = trim($m[1]);
+            if ($base !== '') {
+                return $base;
+            }
+        }
+
+        if (preg_match('/^(.+?)[_-](\d{2})$/', $trimmed, $m2) && count($siblingNames) > 1) {
+            $base = trim($m2[1]);
+            if ($base !== '') {
+                $baseLower = strtolower($base);
+                $matches = 0;
+                foreach ($siblingNames as $sib) {
+                    if (preg_match('/^(.+?)[_-](\d{2})$/', trim((string)$sib), $sm)
+                        && strtolower(trim($sm[1])) === $baseLower) {
+                        $matches++;
+                        if ($matches >= 2) {
+                            return $base;
+                        }
+                    }
+                }
+            }
+        }
+
+        return $trimmed;
+    }
+
+    /**
      * List all visible Moodle cohorts (classrooms/groups) with student counts.
+     * Consolidates per-student numbered cohorts (e.g. "7A_001", "7A_002") into a single
+     * grouped class ("7A") so 1 class holds many students.
      *
      * @return array
      */
@@ -290,18 +333,46 @@ class manage_classes_and_users {
             $countmap[(int)$row->cohortid] = (int)$row->student_count;
         }
 
-        $result = [];
+        $allNames = array_map(fn($r) => (string)$r->name, array_values($records));
+        $grouped = [];
+
         foreach ($records as $r) {
-            $result[] = [
-                'id' => (int)$r->id,
-                'name' => $r->name,
-                'code' => $r->idnumber ?? '',
-                'description' => trim(strip_tags((string)($r->description ?? ''))),
-                'student_count' => $countmap[(int)$r->id] ?? 0,
-            ];
+            $rawName = trim((string)$r->name);
+            if ($rawName === '') {
+                continue;
+            }
+            $canonicalName = self::normalize_class_group_name($rawName, $allNames);
+            $groupKey = strtolower($canonicalName);
+            $cohortId = (int)$r->id;
+            $members = $countmap[$cohortId] ?? 0;
+
+            if (!isset($grouped[$groupKey])) {
+                $isExactMatch = (strtolower($rawName) === $groupKey);
+                $grouped[$groupKey] = [
+                    'id' => $cohortId,
+                    'merged_cohort_ids' => [$cohortId],
+                    'name' => $canonicalName,
+                    'code' => $isExactMatch ? ($r->idnumber ?? $canonicalName) : $canonicalName,
+                    'description' => $isExactMatch
+                        ? trim(strip_tags((string)($r->description ?? '')))
+                        : "Kelas {$canonicalName}",
+                    'student_count' => $members,
+                ];
+            } else {
+                $grouped[$groupKey]['merged_cohort_ids'][] = $cohortId;
+                $grouped[$groupKey]['student_count'] += $members;
+                if (strtolower($rawName) === $groupKey) {
+                    $grouped[$groupKey]['id'] = $cohortId;
+                    $grouped[$groupKey]['code'] = $r->idnumber ?? $canonicalName;
+                    $desc = trim(strip_tags((string)($r->description ?? '')));
+                    if ($desc !== '') {
+                        $grouped[$groupKey]['description'] = $desc;
+                    }
+                }
+            }
         }
 
-        return $result;
+        return array_values($grouped);
     }
 
     /**
@@ -742,13 +813,18 @@ class manage_classes_and_users {
               ORDER BY cm.id ASC"
         );
 
+        $allCohortNames = [];
+        foreach ($memberships as $m) {
+            $allCohortNames[] = (string)$m->class_name;
+        }
+
         $usermap = [];
         foreach ($memberships as $m) {
             $uid = (int)$m->userid;
             if (!isset($usermap[$uid])) {
                 $usermap[$uid] = [
                     'class_id' => (int)$m->class_id,
-                    'class_name' => (string)$m->class_name,
+                    'class_name' => self::normalize_class_group_name((string)$m->class_name, $allCohortNames),
                 ];
             }
         }
@@ -814,8 +890,11 @@ class manage_classes_and_users {
 
             if ($role === 'STUDENT') {
                 $resolvedFullName = $firstname !== '' ? $firstname : ($lastname !== '' && $lastname !== '-' ? $lastname : (string)$u->username);
-                $resolvedClassName = ($lastname !== '' && $lastname !== '-')
-                    ? $lastname
+                $rawLastClass = ($lastname !== '' && $lastname !== '-')
+                    ? self::normalize_class_group_name($lastname)
+                    : '';
+                $resolvedClassName = $rawLastClass !== ''
+                    ? $rawLastClass
                     : ($usermap[$uid]['class_name'] ?? ($courseGroupNameByUser[$uid] ?? ''));
             } else {
                 $resolvedFullName = trim($firstname . ($lastname !== '' && $lastname !== '-' ? ' ' . $lastname : ''));
